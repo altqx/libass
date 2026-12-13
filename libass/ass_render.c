@@ -227,6 +227,7 @@ void ass_renderer_done(ASS_Renderer *render_priv)
         FT_Done_FreeType(render_priv->ftlibrary);
     free(render_priv->eimg);
     free(render_priv->collision_scratch);
+    free(render_priv->batch);
 
     free(render_priv->settings.default_font);
     free(render_priv->settings.default_family);
@@ -343,6 +344,16 @@ static double y2scr_sub(RenderContext *state, double y)
         (render_priv->height - render_priv->fit_height);
 }
 
+typedef struct {
+    ASS_Renderer *renderer;
+    CombinedBitmapInfo *bitmaps;
+    unsigned n_bitmaps;
+    int clip_x0, clip_y0, clip_x1, clip_y1;
+    int clip_mode, clip_drawing_mode, border_style;
+    Bitmap *mask;
+    ASS_Vector pos;
+} ImageContext;
+
 /*
  * \brief Convert bitmap glyphs into ASS_Image list with inverse clipping
  *
@@ -356,7 +367,7 @@ static double y2scr_sub(RenderContext *state, double y)
  * In an additional pass, the rectangles need to be split up left/right for
  * karaoke effects.  This can result in a lot of bitmaps (6 to be exact).
  */
-static ASS_Image **render_glyph_i(RenderContext *state,
+static ASS_Image **render_glyph_i(ImageContext *state,
                                   Bitmap *bm, int dst_x, int dst_y,
                                   uint32_t color, uint32_t color2, int brk,
                                   ASS_Image **tail, unsigned type,
@@ -462,7 +473,7 @@ static ASS_Image **render_glyph_i(RenderContext *state,
  * Performs clipping. Uses my_draw_bitmap for actual bitmap conversion.
  */
 static ASS_Image **
-render_glyph(RenderContext *state, Bitmap *bm, int dst_x, int dst_y,
+render_glyph(ImageContext *state, Bitmap *bm, int dst_x, int dst_y,
              uint32_t color, uint32_t color2, int brk, ASS_Image **tail,
              unsigned type, CompositeHashValue *source)
 {
@@ -732,12 +743,83 @@ static inline size_t bitmap_size(const Bitmap *bm)
     return bm->stride * bm->h;
 }
 
-/**
- * Iterate through a list of bitmaps and blend with clip vector, if
- * applicable. The blended bitmaps are added to a free list which is freed
- * at the start of a new frame.
- */
-static void blend_vector_clip(RenderContext *state, ASS_Image *head)
+typedef struct {
+    uint8_t *dst;
+    const uint8_t *src, *mask;
+    int dst_stride, src_stride, mask_stride;
+    int w, h;
+} ClipJob;
+
+typedef struct {
+    CompositeHashKey *key;
+    CompositeHashValue *value;
+    bool done;
+} CompositeJob;
+
+typedef struct {
+    ImageContext context;
+    int event_index;
+} PendingEvent;
+
+enum {
+    RUN_BATCH_CAPACITY = 64,
+    CLIP_BATCH_CAPACITY = 96,
+    CLIP_PARALLEL_MIN_PIXELS = 128 * 1024
+};
+
+typedef struct frame_batch {
+    ASS_FrameDispatch dispatch;
+    void *opaque;
+    const BitmapEngine *engine;
+    unsigned n_clips;
+    size_t clip_pixels;
+    ClipJob clips[CLIP_BATCH_CAPACITY];
+    unsigned n_composites, n_runs, n_events;
+    CompositeJob composites[RUN_BATCH_CAPACITY];
+    CombinedBitmapInfo runs[RUN_BATCH_CAPACITY];
+    PendingEvent events[RUN_BATCH_CAPACITY];
+} FrameBatch;
+
+void ass_set_frame_dispatch(ASS_Renderer *priv, ASS_FrameDispatch dispatch,
+                            void *opaque)
+{
+    if (!dispatch) {
+        free(priv->batch);
+        priv->batch = NULL;
+        return;
+    }
+    if (!priv->batch)
+        priv->batch = calloc(1, sizeof(FrameBatch));
+    if (priv->batch) {
+        priv->batch->dispatch = dispatch;
+        priv->batch->opaque = opaque;
+        priv->batch->engine = &priv->engine;
+    }
+}
+
+static void run_clip(void *data, unsigned index)
+{
+    const FrameBatch *batch = data;
+    const ClipJob *job = &batch->clips[index];
+    ENGINE_CALL(batch->engine, mul_bitmaps, job->dst, job->dst_stride,
+                job->src, job->src_stride, job->mask, job->mask_stride,
+                job->w, job->h);
+}
+
+static void flush_clips(FrameBatch *batch)
+{
+    if (!batch || !batch->n_clips)
+        return;
+    if (batch->n_clips == 1 || batch->clip_pixels < CLIP_PARALLEL_MIN_PIXELS ||
+        batch->dispatch(batch->opaque, run_clip, batch, batch->n_clips)) {
+        for (unsigned i = 0; i < batch->n_clips; i++)
+            run_clip(batch, i);
+    }
+    batch->n_clips = 0;
+    batch->clip_pixels = 0;
+}
+
+static void prepare_vector_clip(RenderContext *state, ImageContext *context)
 {
     if (!state->clip_drawing_text.str)
         return;
@@ -765,7 +847,15 @@ static void blend_vector_clip(RenderContext *state, ASS_Image *head)
             !quantize_transform(m, &pos, NULL, true, &key))
         return;
 
-    Bitmap *clip_bm = ass_cache_get(render_priv->cache.bitmap_cache, &key, state);
+    context->mask = ass_cache_get(render_priv->cache.bitmap_cache, &key, state);
+    context->pos = pos;
+}
+
+static void blend_vector_clip(ImageContext *state, ASS_Image *head)
+{
+    ASS_Renderer *render_priv = state->renderer;
+    ASS_Vector pos = state->pos;
+    const Bitmap *clip_bm = state->mask;
     if (!clip_bm)
         return;
 
@@ -834,11 +924,20 @@ static void blend_vector_clip(RenderContext *state, ASS_Image *head)
             if (!nbuffer)
                 break;
 
-            // Blend together
-            ENGINE_CALL(&render_priv->engine, mul_bitmaps, nbuffer, ns,
-                        abuffer + atop * as + aleft, as,
-                        bbuffer + btop * bs + bleft, bs,
-                        w, h);
+            const uint8_t *src = abuffer + atop * as + aleft;
+            const uint8_t *mask = bbuffer + btop * bs + bleft;
+            FrameBatch *batch = render_priv->batch;
+            if (batch) {
+                batch->clips[batch->n_clips++] = (ClipJob) {
+                    nbuffer, src, mask, ns, as, bs, w, h
+                };
+                batch->clip_pixels += (size_t) w * h;
+                if (batch->n_clips == CLIP_BATCH_CAPACITY)
+                    flush_clips(batch);
+            } else {
+                ENGINE_CALL(&render_priv->engine, mul_bitmaps, nbuffer, ns,
+                            src, as, mask, bs, w, h);
+            }
             cur->dst_x += aleft;
             cur->dst_y += atop;
             cur->w = w;
@@ -854,29 +953,29 @@ static void blend_vector_clip(RenderContext *state, ASS_Image *head)
 }
 
 /**
- * \brief Convert TextInfo struct to ASS_Image list
+ * \brief Convert combined bitmaps to an ASS_Image list
  * Splits glyphs in halves when needed (for \kf karaoke).
  */
-static ASS_Image *render_text(RenderContext *state)
+static ASS_Image *render_text(ImageContext *state)
 {
     ASS_Image *head;
     ASS_Image **tail = &head;
-    unsigned n_bitmaps = state->text_info.n_bitmaps;
-    CombinedBitmapInfo *bitmaps = state->text_info.combined_bitmaps;
+    unsigned n_bitmaps = state->n_bitmaps;
+    CombinedBitmapInfo *bitmaps = state->bitmaps;
 
     for (unsigned i = 0; i < n_bitmaps; i++) {
         CombinedBitmapInfo *info = &bitmaps[i];
-        if (!info->bm_s || state->border_style == 4)
+        if (!info->image || !info->image->bm_s.buffer || state->border_style == 4)
             continue;
 
         tail =
-            render_glyph(state, info->bm_s, info->x, info->y, info->c[3], 0,
+            render_glyph(state, &info->image->bm_s, info->x, info->y, info->c[3], 0,
                          1000000, tail, IMAGE_TYPE_SHADOW, info->image);
     }
 
     for (unsigned i = 0; i < n_bitmaps; i++) {
         CombinedBitmapInfo *info = &bitmaps[i];
-        if (!info->bm_o)
+        if (!info->image || !info->image->bm_o.buffer)
             continue;
 
         if ((info->effect_type == EF_KARAOKE_KO)
@@ -884,36 +983,36 @@ static ASS_Image *render_text(RenderContext *state)
             // do nothing
         } else {
             tail =
-                render_glyph(state, info->bm_o, info->x, info->y, info->c[2],
+                render_glyph(state, &info->image->bm_o, info->x, info->y, info->c[2],
                              0, 1000000, tail, IMAGE_TYPE_OUTLINE, info->image);
         }
     }
 
     for (unsigned i = 0; i < n_bitmaps; i++) {
         CombinedBitmapInfo *info = &bitmaps[i];
-        if (!info->bm)
+        if (!info->image || !info->image->bm.buffer)
             continue;
 
         if ((info->effect_type == EF_KARAOKE)
                 || (info->effect_type == EF_KARAOKE_KO)) {
             if (info->effect_timing > 0)
                 tail =
-                    render_glyph(state, info->bm, info->x, info->y,
+                    render_glyph(state, &info->image->bm, info->x, info->y,
                                  info->c[0], 0, 1000000, tail,
                                  IMAGE_TYPE_CHARACTER, info->image);
             else
                 tail =
-                    render_glyph(state, info->bm, info->x, info->y,
+                    render_glyph(state, &info->image->bm, info->x, info->y,
                                  info->c[1], 0, 1000000, tail,
                                  IMAGE_TYPE_CHARACTER, info->image);
         } else if (info->effect_type == EF_KARAOKE_KF) {
             tail =
-                render_glyph(state, info->bm, info->x, info->y, info->c[0],
+                render_glyph(state, &info->image->bm, info->x, info->y, info->c[0],
                              info->c[1], info->effect_timing, tail,
                              IMAGE_TYPE_CHARACTER, info->image);
         } else
             tail =
-                render_glyph(state, info->bm, info->x, info->y, info->c[0],
+                render_glyph(state, &info->image->bm, info->x, info->y, info->c[0],
                              0, 1000000, tail, IMAGE_TYPE_CHARACTER, info->image);
     }
 
@@ -2488,7 +2587,13 @@ static double restore_blur(int qblur)
     return sigma * sigma;
 }
 
-// Convert glyphs to bitmaps, combine them, apply blur, generate shadows.
+typedef struct {
+    ASS_Renderer *renderer;
+    FrameBatch *batch;
+} CompositeRequest;
+
+static void flush_events(ASS_Renderer *priv);
+
 static void render_and_combine_glyphs(RenderContext *state,
                                       double device_x, double device_y)
 {
@@ -2570,7 +2675,6 @@ static void render_and_combine_glyphs(RenderContext *state,
                     filter->shadow.x = filter->shadow.y = 0;
 
                 current_info->x = current_info->y = INT_MAX;
-                current_info->bm = current_info->bm_o = current_info->bm_s = NULL;
                 current_info->image = NULL;
 
                 current_info->bitmap_count = 0;
@@ -2611,6 +2715,13 @@ static void render_and_combine_glyphs(RenderContext *state,
         }
     }
 
+    FrameBatch *batch = render_priv->batch;
+    if (batch && (nb_bitmaps > RUN_BATCH_CAPACITY - batch->n_runs ||
+                  state->border_style == 4))
+        flush_events(render_priv);
+    if (nb_bitmaps > RUN_BATCH_CAPACITY || state->border_style == 4)
+        batch = NULL;
+    CompositeRequest request = {render_priv, batch};
     for (int i = 0; i < nb_bitmaps; i++) {
         CombinedBitmapInfo *info = &combined_info[i];
         if (!info->bitmap_count)
@@ -2633,18 +2744,7 @@ static void render_and_combine_glyphs(RenderContext *state,
         key.filter = info->filter;
         key.bitmap_count = info->bitmap_count;
         key.bitmaps = bitmaps;
-        CompositeHashValue *val = ass_cache_get(render_priv->cache.composite_cache, &key, render_priv);
-        if (!val)
-            continue;
-
-        if (val->bm.buffer)
-            info->bm = &val->bm;
-        if (val->bm_o.buffer)
-            info->bm_o = &val->bm_o;
-        if (val->bm_s.buffer)
-            info->bm_s = &val->bm_s;
-        info->image = val;
-        continue;
+        info->image = ass_cache_get(render_priv->cache.composite_cache, &key, &request);
     }
 
     text_info->n_bitmaps = nb_bitmaps;
@@ -2685,11 +2785,9 @@ int ass_be_padding(int be)
 }
 
 
-size_t ass_composite_construct(void *key, void *value, void *priv)
+static void build_composite(const BitmapEngine *engine, BlurContext *blur,
+                            CompositeHashKey *k, CompositeHashValue *v)
 {
-    ASS_Renderer *render_priv = priv;
-    CompositeHashKey *k = key;
-    CompositeHashValue *v = value;
     memset(v, 0, sizeof(*v));
 
     ASS_Rect rect, rect_o;
@@ -2714,10 +2812,10 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
 
     int bord = ass_be_padding(k->filter.be);
     if (!bord && n_bm == 1) {
-        ass_copy_bitmap(&render_priv->engine, &v->bm, last->bm);
+        ass_copy_bitmap(engine, &v->bm, last->bm);
         v->bm.left += last->pos.x;
         v->bm.top  += last->pos.y;
-    } else if (n_bm && ass_alloc_bitmap(&render_priv->engine, &v->bm,
+    } else if (n_bm && ass_alloc_bitmap(engine, &v->bm,
                                         rect.x_max - rect.x_min + 2 * bord,
                                         rect.y_max - rect.y_min + 2 * bord,
                                         true)) {
@@ -2733,16 +2831,16 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
             assert(x >= 0 && x + src->w <= dst->w);
             assert(y >= 0 && y + src->h <= dst->h);
             unsigned char *buf = dst->buffer + y * dst->stride + x;
-            ENGINE_CALL(&render_priv->engine, add_bitmaps, buf, dst->stride,
+            ENGINE_CALL(engine, add_bitmaps, buf, dst->stride,
                         src->buffer, src->stride,
                         src->w, src->h);
         }
     }
     if (!bord && n_bm_o == 1) {
-        ass_copy_bitmap(&render_priv->engine, &v->bm_o, last_o->bm_o);
+        ass_copy_bitmap(engine, &v->bm_o, last_o->bm_o);
         v->bm_o.left += last_o->pos_o.x;
         v->bm_o.top  += last_o->pos_o.y;
-    } else if (n_bm_o && ass_alloc_bitmap(&render_priv->engine, &v->bm_o,
+    } else if (n_bm_o && ass_alloc_bitmap(engine, &v->bm_o,
                                           rect_o.x_max - rect_o.x_min + 2 * bord,
                                           rect_o.y_max - rect_o.y_min + 2 * bord,
                                           true)) {
@@ -2758,7 +2856,7 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
             assert(x >= 0 && x + src->w <= dst->w);
             assert(y >= 0 && y + src->h <= dst->h);
             unsigned char *buf = dst->buffer + y * dst->stride + x;
-            ENGINE_CALL(&render_priv->engine, add_bitmaps, buf, dst->stride,
+            ENGINE_CALL(engine, add_bitmaps, buf, dst->stride,
                         src->buffer, src->stride,
                         src->w, src->h);
         }
@@ -2768,41 +2866,121 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
     double r2x = restore_blur(k->filter.blur_x);
     double r2y = restore_blur(k->filter.blur_y);
     if (!(flags & FILTER_NONZERO_BORDER) || (flags & FILTER_BORDER_STYLE_3))
-        ass_synth_blur(&render_priv->engine, &render_priv->state.blur_ctx,
+        ass_synth_blur(engine, blur,
                        &v->bm, k->filter.be, r2x, r2y);
-    ass_synth_blur(&render_priv->engine, &render_priv->state.blur_ctx,
+    ass_synth_blur(engine, blur,
                    &v->bm_o, k->filter.be, r2x, r2y);
 
     if (!(flags & FILTER_FILL_IN_BORDER) && !(flags & FILTER_FILL_IN_SHADOW))
-        ass_fix_outline(&render_priv->engine, &v->bm, &v->bm_o);
+        ass_fix_outline(engine, &v->bm, &v->bm_o);
 
     if (flags & FILTER_NONZERO_SHADOW) {
         if (flags & FILTER_NONZERO_BORDER) {
-            ass_copy_bitmap(&render_priv->engine, &v->bm_s, &v->bm_o);
+            ass_copy_bitmap(engine, &v->bm_s, &v->bm_o);
             if ((flags & FILTER_FILL_IN_BORDER) && !(flags & FILTER_FILL_IN_SHADOW))
-                ass_fix_outline(&render_priv->engine, &v->bm, &v->bm_s);
+                ass_fix_outline(engine, &v->bm, &v->bm_s);
         } else if (flags & FILTER_BORDER_STYLE_3) {
             v->bm_s = v->bm_o;
             memset(&v->bm_o, 0, sizeof(v->bm_o));
         } else {
-            ass_copy_bitmap(&render_priv->engine, &v->bm_s, &v->bm);
+            ass_copy_bitmap(engine, &v->bm_s, &v->bm);
         }
 
         // Works right even for negative offsets
         // '>>' rounds toward negative infinity, '&' returns correct remainder
         v->bm_s.left += k->filter.shadow.x >> 6;
         v->bm_s.top  += k->filter.shadow.y >> 6;
-        ass_shift_bitmap(&render_priv->engine, &v->bm_s,
+        ass_shift_bitmap(engine, &v->bm_s,
                          k->filter.shadow.x & SUBPIXEL_MASK,
                          k->filter.shadow.y & SUBPIXEL_MASK);
     }
 
     if ((flags & FILTER_FILL_IN_SHADOW) && !(flags & FILTER_FILL_IN_BORDER))
-        ass_fix_outline(&render_priv->engine, &v->bm, &v->bm_o);
+        ass_fix_outline(engine, &v->bm, &v->bm_o);
+}
 
-    return sizeof(CompositeHashKey) + sizeof(CompositeHashValue) +
-        k->bitmap_count * sizeof(BitmapRef) +
-        bitmap_size(&v->bm) + bitmap_size(&v->bm_o) + bitmap_size(&v->bm_s);
+static size_t composite_bytes(const CompositeHashValue *v)
+{
+    return bitmap_size(&v->bm) + bitmap_size(&v->bm_o) + bitmap_size(&v->bm_s);
+}
+
+size_t ass_composite_construct(void *key, void *value, void *priv)
+{
+    CompositeRequest *request = priv;
+    FrameBatch *batch = request->batch;
+    CompositeHashKey *k = key;
+    size_t bytes = sizeof(*k) + sizeof(CompositeHashValue) +
+                   k->bitmap_count * sizeof(BitmapRef);
+    if (batch) {
+        assert(batch->n_composites < RUN_BATCH_CAPACITY);
+        batch->composites[batch->n_composites++] = (CompositeJob) {k, value, false};
+        return bytes;
+    }
+    ASS_Renderer *renderer = request->renderer;
+    build_composite(&renderer->engine, &renderer->state.blur_ctx, k, value);
+    return bytes + composite_bytes(value);
+}
+
+static void run_composite(void *data, unsigned index)
+{
+    FrameBatch *batch = data;
+    CompositeJob *job = &batch->composites[index];
+    BlurContext blur = {0};
+    build_composite(batch->engine, &blur, job->key, job->value);
+    ass_blur_context_done(&blur);
+    job->done = true;
+}
+
+static void flush_events(ASS_Renderer *priv)
+{
+    FrameBatch *batch = priv->batch;
+    if (!batch || !batch->n_events)
+        return;
+
+    if (batch->n_composites > 1)
+        batch->dispatch(batch->opaque, run_composite, batch, batch->n_composites);
+
+    for (unsigned i = 0; i < batch->n_composites; i++) {
+        CompositeJob *job = &batch->composites[i];
+        if (!job->done)
+            build_composite(batch->engine, &priv->state.blur_ctx, job->key, job->value);
+        ass_cache_add_size(job->value, composite_bytes(job->value));
+    }
+    for (unsigned i = 0; i < batch->n_events; i++) {
+        PendingEvent *event = &batch->events[i];
+        priv->eimg[event->event_index].imgs = render_text(&event->context);
+    }
+    batch->n_composites = batch->n_events = batch->n_runs = 0;
+}
+
+static void render_event_bitmaps(RenderContext *state, EventImages *event)
+{
+    ASS_Renderer *priv = state->renderer;
+    FrameBatch *batch = priv->batch;
+    ImageContext context = {
+        .renderer = priv,
+        .bitmaps = state->text_info.combined_bitmaps,
+        .n_bitmaps = state->text_info.n_bitmaps,
+        .clip_x0 = state->clip_x0, .clip_y0 = state->clip_y0,
+        .clip_x1 = state->clip_x1, .clip_y1 = state->clip_y1,
+        .clip_mode = state->clip_mode,
+        .clip_drawing_mode = state->clip_drawing_mode,
+        .border_style = state->border_style,
+    };
+    prepare_vector_clip(state, &context);
+    if (!batch || !batch->n_composites) {
+        event->imgs = render_text(&context);
+        return;
+    }
+
+    assert(context.n_bitmaps <= RUN_BATCH_CAPACITY - batch->n_runs);
+    memcpy(batch->runs + batch->n_runs, context.bitmaps,
+           context.n_bitmaps * sizeof(*context.bitmaps));
+    context.bitmaps = batch->runs + batch->n_runs;
+    batch->n_runs += context.n_bitmaps;
+    batch->events[batch->n_events++] = (PendingEvent) {context, event - priv->eimg};
+    if (batch->n_events == RUN_BATCH_CAPACITY)
+        flush_events(priv);
 }
 
 static void add_background(RenderContext *state, EventImages *event_images)
@@ -3093,7 +3271,7 @@ ass_render_event(RenderContext *state, ASS_Event *event,
     event_images->detect_collisions = state->detect_collisions;
     event_images->shift_direction = (valign == VALIGN_SUB) ? -1 : 1;
     event_images->event = event;
-    event_images->imgs = render_text(state);
+    render_event_bitmaps(state, event_images);
 
     if (state->border_style == 4)
         add_background(state, event_images);
@@ -3605,6 +3783,9 @@ typedef enum {
 static ASS_Image *finish_frame(ASS_Renderer *priv, int cnt,
                                CollisionMode collisions, int *detect_change)
 {
+    flush_events(priv);
+    flush_clips(priv->batch);
+
     // sort by layer
     if (cnt > 0)
         qsort(priv->eimg, cnt, sizeof(EventImages), cmp_event_layer);
