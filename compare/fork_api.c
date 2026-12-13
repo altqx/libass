@@ -1312,7 +1312,7 @@ static void test_frame_dispatch(void)
     ass_set_cache_limits(parallel, 100, 1);
     DispatchProbe probe = {0};
     ass_set_frame_dispatch(parallel, reverse_dispatch, &probe);
-    const int times[] = {249, 250, 350, 350, 1999, 2000, 1100, 0, 700};
+    const int times[] = {249, 250, 350, 350, 351, 352, 1999, 2000, 1100, 0, 700};
     for (int pass = 0; pass < 3; pass++) {
         probe.calls = 0;
         probe.fail = pass == 1;

@@ -56,6 +56,8 @@ typedef struct {
     CompositeHashValue *source;
     unsigned char *buffer;
     size_t ref_count;
+    uint64_t composite_id, mask_id;
+    uintptr_t source_pixels, mask_pixels;
 } ASS_ImagePriv;
 
 typedef struct {
