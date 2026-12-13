@@ -22,6 +22,17 @@ Performance against upstream `60679ac`. Times are the minimum render-loop thread
 | `ass_renderer_init` + `ass_renderer_done` | 1.17 ms | 8.3 µs | about 140x faster |
 | `ass_set_frame_size` with empty caches | 666 µs | 0.03 µs | effectively free |
 
+Re-checked after merging upstream `2e16911` (including HarfBuzz font/shape-plan reuse and packed scalar cache hashing) on the same machine (Ryzen 5 5600, gcc 16.2, `-O3`; identical frame hashes across upstream, fork serial, and 6-thread dispatch):
+
+| Workload | upstream `2e16911` | fork (serial) | fork (6 threads) | change (6T vs upstream) |
+|---|---:|---:|---:|---:|
+| `ass_renderer_init` + `ass_renderer_done` | 1.51 ms | 6.03 µs | 5.74 µs | about 260x faster |
+| `ass_set_frame_size` with empty caches | 133 µs | 0.012 µs | 0.012 µs | effectively free |
+| 4,000-event track, 800 frames at 1080p | 241 ms | 237 ms | 199 ms | 1.21x faster |
+| Heavy 48-event moving + blurred + vector-clipped, 400 frames at 1080p | 494 ms (p50 0.84 ms) | 489 ms (p50 0.83 ms) | 381 ms (p50 0.52 ms) | 1.30x total (1.63x p50) |
+| Heavy 48-event, 720p storage to 1080p frame, 400 frames | 495 ms (p50 0.82 ms) | 489 ms (p50 0.80 ms) | 387 ms (p50 0.53 ms) | 1.28x total (1.56x p50) |
+| Heavy 48-event, 1080p storage to 4K frame, 400 frames | 1.79 s (p50 3.07 ms) | 1.79 s (p50 3.06 ms) | 1.45 s (p50 2.29 ms) | 1.24x total (1.34x p50) |
+
 The main changes are listed below; each commit message has its details and measurements:
 
 - **Event selection:** per-64-event block summaries let `ass_render_frame` skip events that cannot be active, so per-frame cost no longer grows with the length of the track.
@@ -29,6 +40,7 @@ The main changes are listed below; each commit message has its details and measu
 - **Allocations:** image nodes and composite bitmap runs are reused across frames, the blur scratch buffer is reused (capped at 4 MiB), blur parameter search is memoized, the FriBidi joining-type buffer is kept per shaper, and collision placement inserts into a sorted list instead of re-sorting it.
 - **Caches:** hash tables start small and grow on demand (about 14 KiB of buckets instead of 3 MiB), and a use-after-free in `ass_cache_empty` is fixed.
 - **Bitmap kernels:** `fix_outline` and `shift_bitmap` have SSE2/AVX2/NEON/WASM SIMD kernels.
+- **Intra-frame parallelism:** an optional synchronous dispatcher (`ass_set_frame_dispatch`) runs independent composite blur/outline/shadow builds (with retained per-worker blur scratch) and vector clip masks on a caller-owned pool, while reusing unchanged clipped buffers across consecutive frames. Frame output stays bit-identical to serial rendering.
 - **wasm32:** horizontal blur taps stay in registers, and kernels are called directly instead of through `call_indirect`.
 
 Fork-only API (declared in `libass/ass.h`):
