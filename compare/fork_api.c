@@ -1246,6 +1246,102 @@ static void test_add_font_ref(void)
     ass_library_done(lib);
 }
 
+typedef struct {
+    unsigned calls;
+    int fail;
+} DispatchProbe;
+
+static int reverse_dispatch(void *opaque, ASS_FrameJob job, void *jobs, unsigned count)
+{
+    DispatchProbe *probe = opaque;
+    probe->calls++;
+    CHECK(count > 1, "empty or singleton batch");
+    while (count) {
+        job(jobs, --count);
+        if (probe->fail)
+            return -1;
+    }
+    return 0;
+}
+
+static int same_images(const ASS_Image *a, const ASS_Image *b)
+{
+    for (; a && b; a = a->next, b = b->next) {
+        if (a->type != b->type || a->color != b->color ||
+            a->dst_x != b->dst_x || a->dst_y != b->dst_y ||
+            a->w != b->w || a->h != b->h || a->stride != b->stride)
+            return 0;
+        for (int y = 0; y < a->h; y++) {
+            ptrdiff_t offset = (ptrdiff_t) y * a->stride;
+            if (memcmp(a->bitmap + offset, b->bitmap + offset, a->w))
+                return 0;
+        }
+    }
+    return !a && !b;
+}
+
+static void test_frame_dispatch(void)
+{
+    char *script = collide_script();
+    ASS_Track *a = parse(script, strlen(script));
+    ASS_Track *b = parse(script, strlen(script));
+    free(script);
+    for (int i = 0; i < 48; i++) {
+        char line[512];
+        int len = snprintf(line, sizeof(line),
+            "Dialogue: %d,0:00:00.25,0:00:02.00,Default,,0,0,0,,"
+            "{\\move(100,180,330,220)\\shad3\\blur2\\frz%d\\fad(100,100)"
+            "\\%sclip(m 30 70 l 620 80 590 300 40 280)}Mask %d with text",
+            i % 3, i, i % 11 ? "" : "i", i);
+        CHECK(ass_track_splice_events(a, i, 0, line, len) == 1, "insert serial event");
+        CHECK(ass_track_splice_events(b, i, 0, line, len) == 1, "insert parallel event");
+    }
+    char runs[4096] = "Dialogue: 2,0:00:00.25,0:00:02.00,Default,,0,0,0,,";
+    for (int i = 0; i < 80; i++)
+        strcat(runs, i % 2 ? "{\\c&HFF&}a" : "{\\c&HFFFF&}b");
+    CHECK(ass_track_splice_events(a, 39, 0, runs, strlen(runs)) == 1, "insert long serial event");
+    CHECK(ass_track_splice_events(b, 39, 0, runs, strlen(runs)) == 1, "insert long parallel event");
+    const char duplicate[] = "Dialogue: 1,0:00:00.25,0:00:02.00,Top,,0,0,0,,{\\blur2}shared";
+    for (int i = 0; i < 64; i++) {
+        CHECK(ass_track_splice_events(a, 49, 0, duplicate, strlen(duplicate)) == 1, "serial repeat");
+        CHECK(ass_track_splice_events(b, 49, 0, duplicate, strlen(duplicate)) == 1, "parallel repeat");
+    }
+    ASS_Renderer *serial = new_renderer(library);
+    ASS_Renderer *parallel = new_renderer(library);
+    ass_set_cache_limits(serial, 100, 1);
+    ass_set_cache_limits(parallel, 100, 1);
+    DispatchProbe probe = {0};
+    ass_set_frame_dispatch(parallel, reverse_dispatch, &probe);
+    const int times[] = {249, 250, 350, 350, 1999, 2000, 1100, 0, 700};
+    for (int pass = 0; pass < 3; pass++) {
+        probe.calls = 0;
+        probe.fail = pass == 1;
+        if (pass == 2)
+            ass_set_frame_dispatch(parallel, NULL, NULL);
+        for (size_t i = 0; i < sizeof(times) / sizeof(times[0]); i++) {
+            int ca, cb;
+            ASS_Image *ia = ass_render_frame(serial, a, times[i], &ca);
+            ASS_Image *ib = ass_render_frame(parallel, b, times[i], &cb);
+            CHECK(ca == cb && same_images(ia, ib), "dispatch pass %d at %d", pass, times[i]);
+            if (times[i] == 350)
+                CHECK(ass_frame_pack_atlas(parallel, ib, 2048, 1, 8), "retain frame");
+        }
+        CHECK(pass == 2 ? !probe.calls : probe.calls > 0, "dispatcher calls on pass %d", pass);
+        probe.calls = 0;
+        int ids[32], ca, cb;
+        for (int i = 0; i < 32; i++)
+            ids[i] = 31 - i;
+        ASS_Image *ia = ass_render_events(serial, a, ids, 32, 500, 0, &ca);
+        ASS_Image *ib = ass_render_events(parallel, b, ids, 32, 500, 0, &cb);
+        CHECK(ca == cb && same_images(ia, ib), "subset dispatch pass %d", pass);
+        CHECK(pass == 2 ? !probe.calls : probe.calls > 0, "subset calls on pass %d", pass);
+    }
+    ass_renderer_done(parallel);
+    ass_renderer_done(serial);
+    ass_free_track(a);
+    ass_free_track(b);
+}
+
 int main(int argc, char *argv[])
 {
     if (argc > 1)
@@ -1269,6 +1365,7 @@ int main(int argc, char *argv[])
     test_splice();
     test_set_style();
     test_render_events();
+    test_frame_dispatch();
     test_add_font_ref();
 
     ass_renderer_done(renderer);

@@ -115,7 +115,6 @@ typedef struct {
     size_t first_bitmap;        // index of first BitmapRef in TextInfo.bitmap_refs
 
     int x, y;
-    Bitmap *bm, *bm_o, *bm_s;   // glyphs, outline, shadow bitmaps
     CompositeHashValue *image;
 } CombinedBitmapInfo;
 
@@ -357,6 +356,7 @@ struct ass_renderer {
     CacheStore cache;
 
     BitmapEngine engine;
+    struct frame_batch *batch;
 
     ASS_GlyphRunCallback glyph_run_callback;
     void *glyph_run_callback_user_data;

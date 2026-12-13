@@ -24,7 +24,7 @@
 #include <stdarg.h>
 #include "ass_types.h"
 
-#define LIBASS_VERSION 0x01705040
+#define LIBASS_VERSION 0x01705050
 
 #ifdef __cplusplus
 extern "C" {
@@ -682,6 +682,24 @@ int ass_fonts_update(ASS_Renderer *priv);
  */
 void ass_set_cache_limits(ASS_Renderer *priv, int glyph_max,
                           int bitmap_max_size);
+
+#define LIBASS_HAS_FRAME_DISPATCH 1
+typedef void (*ASS_FrameJob)(void *jobs, unsigned index);
+typedef int (*ASS_FrameDispatch)(void *opaque, ASS_FrameJob job,
+                                 void *jobs, unsigned count);
+
+/**
+ * \brief Schedule independent frame bitmap jobs on a caller-owned pool.
+ *
+ * The dispatcher calls job(jobs, i) once per i in [0, count), in any order
+ * or concurrently, and returns 0. It must join all jobs before returning,
+ * even on failure (nonzero, libass completes the batch serially). It must not
+ * retain jobs or reenter the renderer. The renderer borrows opaque until
+ * the next setter call or destruction. Pass NULL to restore serial rendering,
+ * the default. Small batches may always run serially.
+ */
+void ass_set_frame_dispatch(ASS_Renderer *priv, ASS_FrameDispatch dispatch,
+                            void *opaque);
 
 /**
  * \brief Render a frame, producing a list of ASS_Image.

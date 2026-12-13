@@ -526,6 +526,14 @@ void *ass_cache_key(void *value)
     return (char *) value + align_cache(item->desc->value_size);
 }
 
+void ass_cache_add_size(void *value, size_t bytes)
+{
+    CacheItem *item = value_to_item(value);
+    assert(item->cache && item->size > 1);
+    item->size += bytes;
+    item->cache->cache_size += bytes;
+}
+
 static inline void destroy_item(const CacheDesc *desc, CacheItem *item)
 {
     assert(item->desc == desc);
