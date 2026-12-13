@@ -374,6 +374,7 @@ typedef struct cache_item {
     struct cache_item *next, **prev;
     struct cache_item *queue_next, **queue_prev;
     size_t size, ref_count;
+    uint64_t id;
 } CacheItem;
 
 struct cache {
@@ -385,6 +386,7 @@ struct cache {
     const CacheDesc *desc;
 
     size_t cache_size;
+    uint64_t last_id;
 };
 
 #define CACHE_INITIAL_BUCKETS 256
@@ -496,6 +498,7 @@ void *ass_cache_get(Cache *cache, void *key, void *priv)
     }
     item->cache = cache;
     item->desc = desc;
+    item->id = ++cache->last_id;
     void *new_key = (char *) item + key_offs;
     if (!desc->key_move_func(new_key, key)) {
         free(item);
@@ -532,6 +535,11 @@ void ass_cache_add_size(void *value, size_t bytes)
     assert(item->cache && item->size > 1);
     item->size += bytes;
     item->cache->cache_size += bytes;
+}
+
+uint64_t ass_cache_item_id(void *value)
+{
+    return value_to_item(value)->id;
 }
 
 static inline void destroy_item(const CacheDesc *desc, CacheItem *item)

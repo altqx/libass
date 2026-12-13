@@ -227,7 +227,7 @@ void ass_renderer_done(ASS_Renderer *render_priv)
         FT_Done_FreeType(render_priv->ftlibrary);
     free(render_priv->eimg);
     free(render_priv->collision_scratch);
-    free(render_priv->batch);
+    ass_set_frame_dispatch(render_priv, NULL, NULL);
 
     free(render_priv->settings.default_font);
     free(render_priv->settings.default_family);
@@ -272,6 +272,7 @@ static ASS_Image *my_draw_bitmap(ASS_Renderer *render_priv,
     ass_cache_inc_ref(source);
     img->buffer = source ? NULL : bitmap;
     img->ref_count = 0;
+    img->composite_id = 0;
 
     return &img->result;
 }
@@ -764,6 +765,8 @@ typedef struct {
 enum {
     RUN_BATCH_CAPACITY = 64,
     CLIP_BATCH_CAPACITY = 96,
+    COMPOSITE_WORKERS = 8,
+    CLIP_REUSE_LOOKAHEAD = 8,
     CLIP_PARALLEL_MIN_PIXELS = 128 * 1024
 };
 
@@ -774,18 +777,24 @@ typedef struct frame_batch {
     unsigned n_clips;
     size_t clip_pixels;
     ClipJob clips[CLIP_BATCH_CAPACITY];
-    unsigned n_composites, n_runs, n_events;
+    ASS_Image *previous;
+    unsigned n_composites, n_composite_chunks, n_runs, n_events;
     CompositeJob composites[RUN_BATCH_CAPACITY];
     CombinedBitmapInfo runs[RUN_BATCH_CAPACITY];
     PendingEvent events[RUN_BATCH_CAPACITY];
+    BlurContext blurs[COMPOSITE_WORKERS];
 } FrameBatch;
 
 void ass_set_frame_dispatch(ASS_Renderer *priv, ASS_FrameDispatch dispatch,
                             void *opaque)
 {
     if (!dispatch) {
-        free(priv->batch);
-        priv->batch = NULL;
+        if (priv->batch) {
+            for (unsigned i = 0; i < COMPOSITE_WORKERS; i++)
+                ass_blur_context_done(&priv->batch->blurs[i]);
+            free(priv->batch);
+            priv->batch = NULL;
+        }
         return;
     }
     if (!priv->batch)
@@ -849,6 +858,42 @@ static void prepare_vector_clip(RenderContext *state, ImageContext *context)
 
     context->mask = ass_cache_get(render_priv->cache.bitmap_cache, &key, state);
     context->pos = pos;
+}
+
+static uint8_t *reuse_clip(FrameBatch *batch, ASS_ImagePriv *img, Bitmap *bitmap,
+                           const uint8_t *src, const uint8_t *mask, int w, int h)
+{
+    if (!img->source || !bitmap)
+        return NULL;
+    img->composite_id = ass_cache_item_id(img->source);
+    img->mask_id = ass_cache_item_id(bitmap);
+    img->source_pixels = (uintptr_t) src;
+    img->mask_pixels = (uintptr_t) mask;
+
+    ASS_Image *cur = batch->previous;
+    unsigned seen = 0;
+    while (cur && seen < CLIP_REUSE_LOOKAHEAD) {
+        ASS_ImagePriv *old = (ASS_ImagePriv *) cur;
+        cur = old->result.next;
+        if (!old->composite_id)
+            continue;
+        if (!seen)
+            batch->previous = &old->result;
+        seen++;
+        if (old->composite_id != img->composite_id || old->mask_id != img->mask_id ||
+            old->source_pixels != img->source_pixels || old->mask_pixels != img->mask_pixels ||
+            old->result.w != w || old->result.h != h || old->result.bitmap != old->buffer)
+            continue;
+
+        uint8_t *buffer = old->buffer;
+        old->result.bitmap = old->buffer = NULL;
+        old->composite_id = 0;
+        batch->previous = cur;
+        return buffer;
+    }
+    if (!seen)
+        batch->previous = cur;
+    return NULL;
 }
 
 static void blend_vector_clip(ImageContext *state, ASS_Image *head)
@@ -918,25 +963,29 @@ static void blend_vector_clip(ImageContext *state, ASS_Image *head)
                 continue;
             }
 
-            // Allocate new buffer and add to free list
             unsigned ns = ass_align(align, w);
-            nbuffer = ass_aligned_alloc(align, ns * h + align, false);
-            if (!nbuffer)
-                break;
-
             const uint8_t *src = abuffer + atop * as + aleft;
             const uint8_t *mask = bbuffer + btop * bs + bleft;
             FrameBatch *batch = render_priv->batch;
-            if (batch) {
-                batch->clips[batch->n_clips++] = (ClipJob) {
-                    nbuffer, src, mask, ns, as, bs, w, h
-                };
-                batch->clip_pixels += (size_t) w * h;
-                if (batch->n_clips == CLIP_BATCH_CAPACITY)
-                    flush_clips(batch);
-            } else {
-                ENGINE_CALL(&render_priv->engine, mul_bitmaps, nbuffer, ns,
-                            src, as, mask, bs, w, h);
+            nbuffer = batch ? reuse_clip(batch, (ASS_ImagePriv *) cur, state->mask,
+                                         src, mask, w, h) : NULL;
+            if (!nbuffer) {
+                nbuffer = ass_aligned_alloc(align, ns * h + align, false);
+                if (!nbuffer) {
+                    ((ASS_ImagePriv *) cur)->composite_id = 0;
+                    break;
+                }
+                if (batch) {
+                    batch->clips[batch->n_clips++] = (ClipJob) {
+                        nbuffer, src, mask, ns, as, bs, w, h
+                    };
+                    batch->clip_pixels += (size_t) w * h;
+                    if (batch->n_clips == CLIP_BATCH_CAPACITY)
+                        flush_clips(batch);
+                } else {
+                    ENGINE_CALL(&render_priv->engine, mul_bitmaps, nbuffer, ns,
+                                src, as, mask, bs, w, h);
+                }
             }
             cur->dst_x += aleft;
             cur->dst_y += atop;
@@ -2924,11 +2973,12 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
 static void run_composite(void *data, unsigned index)
 {
     FrameBatch *batch = data;
-    CompositeJob *job = &batch->composites[index];
-    BlurContext blur = {0};
-    build_composite(batch->engine, &blur, job->key, job->value);
-    ass_blur_context_done(&blur);
-    job->done = true;
+    BlurContext *blur = &batch->blurs[index];
+    for (unsigned i = index; i < batch->n_composites; i += batch->n_composite_chunks) {
+        CompositeJob *job = &batch->composites[i];
+        build_composite(batch->engine, blur, job->key, job->value);
+        job->done = true;
+    }
 }
 
 static void flush_events(ASS_Renderer *priv)
@@ -2937,8 +2987,10 @@ static void flush_events(ASS_Renderer *priv)
     if (!batch || !batch->n_events)
         return;
 
-    if (batch->n_composites > 1)
-        batch->dispatch(batch->opaque, run_composite, batch, batch->n_composites);
+    if (batch->n_composites > 1) {
+        batch->n_composite_chunks = FFMIN(batch->n_composites, COMPOSITE_WORKERS);
+        batch->dispatch(batch->opaque, run_composite, batch, batch->n_composite_chunks);
+    }
 
     for (unsigned i = 0; i < batch->n_composites; i++) {
         CompositeJob *job = &batch->composites[i];
@@ -2950,7 +3002,7 @@ static void flush_events(ASS_Renderer *priv)
         PendingEvent *event = &batch->events[i];
         priv->eimg[event->event_index].imgs = render_text(&event->context);
     }
-    batch->n_composites = batch->n_events = batch->n_runs = 0;
+    batch->n_composites = batch->n_composite_chunks = batch->n_events = batch->n_runs = 0;
 }
 
 static void render_event_bitmaps(RenderContext *state, EventImages *event)
@@ -3358,6 +3410,11 @@ ass_start_frame(ASS_Renderer *render_priv, ASS_Track *track,
 
     render_priv->prev_images_root = render_priv->images_root;
     render_priv->images_root = NULL;
+    if (render_priv->batch) {
+        ASS_ImagePriv *previous = (ASS_ImagePriv *) render_priv->prev_images_root;
+        render_priv->batch->previous = previous && previous->ref_count == 1 ?
+                                      &previous->result : NULL;
+    }
 
     check_cache_limits(render_priv, &render_priv->cache);
 
@@ -3827,6 +3884,9 @@ static ASS_Image *finish_frame(ASS_Renderer *priv, int cnt,
 
     if (detect_change)
         *detect_change = ass_detect_change(priv);
+
+    if (priv->batch)
+        priv->batch->previous = NULL;
 
     // free the previous image list
     ass_frame_unref(priv, priv->prev_images_root);
