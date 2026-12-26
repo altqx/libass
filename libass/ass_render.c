@@ -236,6 +236,7 @@ void ass_renderer_done(ASS_Renderer *render_priv)
     if (render_priv->ftlibrary)
         FT_Done_FreeType(render_priv->ftlibrary);
     free(render_priv->eimg);
+    free(render_priv->active_eids);
     free(render_priv->collision_scratch);
     ass_set_frame_dispatch(render_priv, NULL, NULL);
 
@@ -756,6 +757,9 @@ typedef struct {
     const uint8_t *src, *mask;
     int dst_stride, src_stride, mask_stride;
     int w, h;
+    bool inverse;
+    size_t copy_bytes;
+    int aleft, atop;
 } ClipJob;
 
 typedef struct {
@@ -765,16 +769,23 @@ typedef struct {
 } CompositeJob;
 
 typedef struct {
+    BitmapHashKey *key;
+    Bitmap *value;
+    bool done;
+} BitmapJob;
+
+typedef struct {
     ImageContext context;
     int event_index;
 } PendingEvent;
 
 enum {
-    RUN_BATCH_CAPACITY = 64,
-    CLIP_BATCH_CAPACITY = 96,
+    RUN_BATCH_CAPACITY = 512,
+    BITMAP_BATCH_CAPACITY = 2048,
+    CLIP_BATCH_CAPACITY = 256,
     COMPOSITE_WORKERS = 8,
     CLIP_REUSE_LOOKAHEAD = 8,
-    CLIP_PARALLEL_MIN_PIXELS = 128 * 1024
+    CLIP_PARALLEL_MIN_PIXELS = 64 * 1024
 };
 
 typedef struct frame_batch {
@@ -790,22 +801,51 @@ typedef struct frame_batch {
     CombinedBitmapInfo runs[RUN_BATCH_CAPACITY];
     PendingEvent events[RUN_BATCH_CAPACITY];
     BlurContext blurs[COMPOSITE_WORKERS];
+    bool defer_bitmaps;
+    unsigned n_bitmaps, n_bitmap_chunks;
+    BitmapJob bitmaps[BITMAP_BATCH_CAPACITY];
+    RasterizerData rasterizers[COMPOSITE_WORKERS];
+    unsigned rasterizers_inited;
 } FrameBatch;
+
+static void frame_batch_done(FrameBatch *batch)
+{
+    if (!batch)
+        return;
+    for (unsigned i = 0; i < COMPOSITE_WORKERS; i++)
+        ass_blur_context_done(&batch->blurs[i]);
+    for (unsigned i = 0; i < batch->rasterizers_inited; i++)
+        ass_rasterizer_done(&batch->rasterizers[i]);
+    free(batch);
+}
 
 void ass_set_frame_dispatch(ASS_Renderer *priv, ASS_FrameDispatch dispatch,
                             void *opaque)
 {
     if (!dispatch) {
-        if (priv->batch) {
-            for (unsigned i = 0; i < COMPOSITE_WORKERS; i++)
-                ass_blur_context_done(&priv->batch->blurs[i]);
-            free(priv->batch);
-            priv->batch = NULL;
-        }
+        frame_batch_done(priv->batch);
+        priv->batch = NULL;
         return;
     }
-    if (!priv->batch)
+    if (!priv->batch) {
         priv->batch = calloc(1, sizeof(FrameBatch));
+        if (priv->batch) {
+            unsigned i = 0;
+            for (; i < COMPOSITE_WORKERS; i++) {
+                if (!ass_rasterizer_init(&priv->engine,
+                                         &priv->batch->rasterizers[i],
+                                         RASTERIZER_PRECISION))
+                    break;
+            }
+            if (i < COMPOSITE_WORKERS) {
+                for (unsigned j = 0; j < i; j++)
+                    ass_rasterizer_done(&priv->batch->rasterizers[j]);
+                priv->batch->rasterizers_inited = 0;
+            } else {
+                priv->batch->rasterizers_inited = COMPOSITE_WORKERS;
+            }
+        }
+    }
     if (priv->batch) {
         priv->batch->dispatch = dispatch;
         priv->batch->opaque = opaque;
@@ -817,9 +857,17 @@ static void run_clip(void *data, unsigned index)
 {
     const FrameBatch *batch = data;
     const ClipJob *job = &batch->clips[index];
-    ENGINE_CALL(batch->engine, mul_bitmaps, job->dst, job->dst_stride,
-                job->src, job->src_stride, job->mask, job->mask_stride,
-                job->w, job->h);
+    if (job->inverse) {
+        memcpy(job->dst, job->src, job->copy_bytes);
+        ENGINE_CALL(batch->engine, imul_bitmaps,
+                    job->dst + (ptrdiff_t) job->atop * job->dst_stride + job->aleft,
+                    job->dst_stride, job->mask, job->mask_stride,
+                    job->w, job->h);
+    } else {
+        ENGINE_CALL(batch->engine, mul_bitmaps, job->dst, job->dst_stride,
+                    job->src, job->src_stride, job->mask, job->mask_stride,
+                    job->w, job->h);
+    }
 }
 
 static void flush_clips(FrameBatch *batch)
@@ -958,10 +1006,32 @@ static void blend_vector_clip(ImageContext *state, ASS_Image *head)
                 break;
 
             // Blend together
-            memcpy(nbuffer, abuffer, ((ah - 1) * as) + aw);
-            ENGINE_CALL(&render_priv->engine, imul_bitmaps,
-                        nbuffer + atop * as + aleft, as,
-                        bbuffer + btop * bs + bleft, bs, w, h);
+            size_t copy_bytes = (size_t) (ah - 1) * as + aw;
+            FrameBatch *batch = render_priv->batch;
+            if (batch) {
+                batch->clips[batch->n_clips++] = (ClipJob) {
+                    .dst = nbuffer,
+                    .src = abuffer,
+                    .mask = bbuffer + btop * bs + bleft,
+                    .dst_stride = as,
+                    .src_stride = as,
+                    .mask_stride = bs,
+                    .w = w,
+                    .h = h,
+                    .inverse = true,
+                    .copy_bytes = copy_bytes,
+                    .aleft = aleft,
+                    .atop = atop,
+                };
+                batch->clip_pixels += (size_t) w * h;
+                if (batch->n_clips == CLIP_BATCH_CAPACITY)
+                    flush_clips(batch);
+            } else {
+                memcpy(nbuffer, abuffer, copy_bytes);
+                ENGINE_CALL(&render_priv->engine, imul_bitmaps,
+                            nbuffer + atop * as + aleft, as,
+                            bbuffer + btop * bs + bleft, bs, w, h);
+            }
         } else {
             // Regular clip
             if (ax + aw < bx || ay + ah < by || ax > bx + bw ||
@@ -984,7 +1054,9 @@ static void blend_vector_clip(ImageContext *state, ASS_Image *head)
                 }
                 if (batch) {
                     batch->clips[batch->n_clips++] = (ClipJob) {
-                        nbuffer, src, mask, ns, as, bs, w, h
+                        .dst = nbuffer, .src = src, .mask = mask,
+                        .dst_stride = (int) ns, .src_stride = as, .mask_stride = bs,
+                        .w = w, .h = h, .inverse = false,
                     };
                     batch->clip_pixels += (size_t) w * h;
                     if (batch->n_clips == CLIP_BATCH_CAPACITY)
@@ -1625,7 +1697,7 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
         return;
 
     info->bm = ass_cache_get(render_priv->cache.bitmap_cache, &key, state);
-    if (!info->bm || !info->bm->buffer)
+    if (!info->bm || (!info->bm->buffer && info->bm->w != -1))
         info->bm = NULL;
 
     *pos_o = *pos;
@@ -1749,7 +1821,7 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
         return;
 
     info->bm_o = ass_cache_get(render_priv->cache.bitmap_cache, &key, state);
-    if (!info->bm_o || !info->bm_o->buffer) {
+    if (!info->bm_o || (!info->bm_o->buffer && info->bm_o->w != -1)) {
         info->bm_o = NULL;
         *pos_o = *pos;
     } else if (!info->bm)
@@ -1761,16 +1833,49 @@ static inline size_t outline_size(const ASS_Outline* outline)
     return sizeof(ASS_Vector) * outline->n_points + outline->n_segments;
 }
 
-size_t ass_bitmap_construct(void *key, void *value, void *priv)
+static bool outline_to_bitmap_mt(const BitmapEngine *engine, RasterizerData *rst,
+                                 Bitmap *bm, ASS_Outline *o1, ASS_Outline *o2)
 {
-    RenderContext *state = priv;
-    BitmapHashKey *k = key;
-    Bitmap *bm = value;
+    if (o1 && !ass_rasterizer_set_outline(rst, o1, false))
+        return false;
+    if (o2 && !ass_rasterizer_set_outline(rst, o2, !!o1))
+        return false;
+    if (rst->bbox.x_min > rst->bbox.x_max || rst->bbox.y_min > rst->bbox.y_max)
+        return false;
 
+    int32_t x_min = (rst->bbox.x_min -   1) >> 6;
+    int32_t y_min = (rst->bbox.y_min -   1) >> 6;
+    int32_t x_max = (rst->bbox.x_max + 127) >> 6;
+    int32_t y_max = (rst->bbox.y_max + 127) >> 6;
+    int32_t w = x_max - x_min;
+    int32_t h = y_max - y_min;
+
+    int mask = (1 << engine->tile_order) - 1;
+    if (w < 0 || h < 0 || w > INT_MAX - mask || h > INT_MAX - mask)
+        return false;
+
+    int32_t tile_w = (w + mask) & ~mask;
+    int32_t tile_h = (h + mask) & ~mask;
+    if (!ass_alloc_bitmap(engine, bm, tile_w, tile_h, false))
+        return false;
+    bm->left = x_min;
+    bm->top  = y_min;
+
+    if (!ass_rasterizer_fill(engine, rst, bm->buffer,
+                             x_min, y_min, bm->stride, tile_h, bm->stride)) {
+        ass_free_bitmap(bm);
+        return false;
+    }
+    return true;
+}
+
+static void build_bitmap_job(const BitmapEngine *engine, RasterizerData *rst,
+                             BitmapHashKey *k, Bitmap *bm)
+{
     double m[3][3];
     restore_transform(m, k);
 
-    ASS_Outline outline[2];
+    ASS_Outline outline[2] = {{0}};
     if (k->matrix_z.x || k->matrix_z.y) {
         ass_outline_transform_3d(&outline[0], &k->outline->outline[0], m);
         ass_outline_transform_3d(&outline[1], &k->outline->outline[1], m);
@@ -1779,13 +1884,68 @@ size_t ass_bitmap_construct(void *key, void *value, void *priv)
         ass_outline_transform_2d(&outline[1], &k->outline->outline[1], m);
     }
 
-    if (!ass_outline_to_bitmap(state, bm, &outline[0], &outline[1]))
+    if (!outline_to_bitmap_mt(engine, rst, bm, &outline[0], &outline[1]))
         memset(bm, 0, sizeof(*bm));
     ass_outline_free(&outline[0]);
     ass_outline_free(&outline[1]);
+}
 
-    return sizeof(BitmapHashKey) + sizeof(Bitmap) + bitmap_size(bm) +
-           sizeof(OutlineHashValue) + outline_size(&k->outline->outline[0]) + outline_size(&k->outline->outline[1]);
+static void run_bitmap(void *data, unsigned index)
+{
+    FrameBatch *batch = data;
+    RasterizerData *rst = &batch->rasterizers[index];
+    for (unsigned i = index; i < batch->n_bitmaps; i += batch->n_bitmap_chunks) {
+        BitmapJob *job = &batch->bitmaps[i];
+        build_bitmap_job(batch->engine, rst, job->key, job->value);
+        job->done = true;
+    }
+}
+
+static void flush_bitmaps(ASS_Renderer *priv)
+{
+    FrameBatch *batch = priv->batch;
+    if (!batch || !batch->n_bitmaps)
+        return;
+
+    if (batch->n_bitmaps > 1 && batch->rasterizers_inited == COMPOSITE_WORKERS) {
+        batch->n_bitmap_chunks = FFMIN(batch->n_bitmaps, COMPOSITE_WORKERS);
+        batch->dispatch(batch->opaque, run_bitmap, batch, batch->n_bitmap_chunks);
+    }
+    for (unsigned i = 0; i < batch->n_bitmaps; i++) {
+        BitmapJob *job = &batch->bitmaps[i];
+        if (!job->done)
+            build_bitmap_job(batch->engine, &priv->state.rasterizer,
+                             job->key, job->value);
+        ass_cache_add_size(job->value, bitmap_size(job->value));
+    }
+    batch->n_bitmaps = batch->n_bitmap_chunks = 0;
+}
+
+size_t ass_bitmap_construct(void *key, void *value, void *priv)
+{
+    RenderContext *state = priv;
+    BitmapHashKey *k = key;
+    Bitmap *bm = value;
+    FrameBatch *batch = state->renderer->batch;
+    size_t meta = sizeof(BitmapHashKey) + sizeof(Bitmap) +
+                  sizeof(OutlineHashValue) +
+                  outline_size(&k->outline->outline[0]) +
+                  outline_size(&k->outline->outline[1]);
+
+    if (batch && batch->defer_bitmaps &&
+            batch->rasterizers_inited == COMPOSITE_WORKERS &&
+            (k->outline->outline[0].n_segments ||
+             k->outline->outline[1].n_segments)) {
+        if (batch->n_bitmaps == BITMAP_BATCH_CAPACITY)
+            flush_bitmaps(state->renderer);
+        memset(bm, 0, sizeof(*bm));
+        bm->w = -1;
+        batch->bitmaps[batch->n_bitmaps++] = (BitmapJob) { k, bm, false };
+        return meta;
+    }
+
+    build_bitmap_job(&state->renderer->engine, &state->rasterizer, k, bm);
+    return meta + bitmap_size(bm);
 }
 
 static void measure_text_on_eol(RenderContext *state, double scale, int cur_line,
@@ -2680,6 +2840,9 @@ static void render_and_combine_glyphs(RenderContext *state,
     CombinedBitmapInfo *combined_info = text_info->combined_bitmaps;
     CombinedBitmapInfo *current_info = NULL;
     ASS_DVector offset;
+    if (render_priv->batch &&
+            render_priv->batch->rasterizers_inited == COMPOSITE_WORKERS)
+        render_priv->batch->defer_bitmaps = true;
     for (int i = 0; i < text_info->length; i++) {
         GlyphInfo *info = text_info->glyphs + i;
         if (info->starts_new_run) new_run = true;
@@ -2790,6 +2953,44 @@ static void render_and_combine_glyphs(RenderContext *state,
     }
 
     FrameBatch *batch = render_priv->batch;
+    if (batch && batch->defer_bitmaps) {
+        batch->defer_bitmaps = false;
+        if (batch->n_bitmaps) {
+            flush_bitmaps(render_priv);
+            for (int r_i = 0; r_i < (int) nb_bitmaps; r_i++) {
+                CombinedBitmapInfo *ci = &combined_info[r_i];
+                BitmapRef *brefs = text_info->bitmap_refs + ci->first_bitmap;
+                size_t out = 0;
+                bool changed = false;
+                for (size_t j = 0; j < ci->bitmap_count; j++) {
+                    BitmapRef ref = brefs[j];
+                    if (ref.bm && !ref.bm->buffer) {
+                        ref.bm = NULL;
+                        changed = true;
+                    }
+                    if (ref.bm_o && !ref.bm_o->buffer) {
+                        ref.bm_o = NULL;
+                        changed = true;
+                    }
+                    if (!ref.bm && !ref.bm_o)
+                        continue;
+                    if (!ref.bm)
+                        ref.pos = ref.pos_o;
+                    else if (!ref.bm_o)
+                        ref.pos_o = ref.pos;
+                    brefs[out++] = ref;
+                }
+                if (changed) {
+                    ci->bitmap_count = out;
+                    ci->x = ci->y = INT_MAX;
+                    for (size_t j = 0; j < out; j++) {
+                        ci->x = FFMIN(ci->x, brefs[j].pos.x);
+                        ci->y = FFMIN(ci->y, brefs[j].pos.y);
+                    }
+                }
+            }
+        }
+    }
     if (batch && (nb_bitmaps > RUN_BATCH_CAPACITY - batch->n_runs ||
                   state->border_style == 4))
         flush_events(render_priv);
@@ -2987,6 +3188,7 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
                    k->bitmap_count * sizeof(BitmapRef);
     if (batch) {
         assert(batch->n_composites < RUN_BATCH_CAPACITY);
+        ((CompositeHashValue *) value)->bm.w = -1;
         batch->composites[batch->n_composites++] = (CompositeJob) {k, value, false};
         return bytes;
     }
@@ -3009,7 +3211,7 @@ static void run_composite(void *data, unsigned index)
 static void flush_events(ASS_Renderer *priv)
 {
     FrameBatch *batch = priv->batch;
-    if (!batch || !batch->n_events)
+    if (!batch || (!batch->n_events && !batch->n_composites))
         return;
 
     if (batch->n_composites > 1) {
@@ -3045,7 +3247,17 @@ static void render_event_bitmaps(RenderContext *state, EventImages *event)
         .border_style = state->border_style,
     };
     prepare_vector_clip(state, &context);
-    if (!batch || !batch->n_composites) {
+    bool event_has_pending_composite = false;
+    if (batch && batch->n_composites) {
+        for (unsigned i = 0; i < context.n_bitmaps; i++) {
+            if (context.bitmaps[i].image &&
+                    context.bitmaps[i].image->bm.w == -1) {
+                event_has_pending_composite = true;
+                break;
+            }
+        }
+    }
+    if (!event_has_pending_composite) {
         event->imgs = render_text(&context);
         return;
     }
@@ -4202,11 +4414,181 @@ static ASS_Image *ass_free_image(ASS_Renderer *render_priv, ASS_Image *img) {
 
 #define EVENT_BLOCK_SHIFT 6
 #define EVENT_BLOCK_SIZE (1 << EVENT_BLOCK_SHIFT)
+#define EVENT_SORT_MIN_EVENTS (EVENT_BLOCK_SIZE * 4)
+
+static inline bool event_start_less(const ASS_Event *events, int a, int b)
+{
+    long long sa = events[a].Start;
+    long long sb = events[b].Start;
+    return sa != sb ? sa < sb : a < b;
+}
+
+static void sift_down_eids_by_start(const ASS_Event *events, int *eids,
+                                    size_t root, size_t n)
+{
+    int v = eids[root];
+    for (;;) {
+        size_t child = 2 * root + 1;
+        if (child >= n)
+            break;
+        if (child + 1 < n && event_start_less(events, eids[child], eids[child + 1]))
+            child++;
+        if (!event_start_less(events, v, eids[child]))
+            break;
+        eids[root] = eids[child];
+        root = child;
+    }
+    eids[root] = v;
+}
+
+static void sort_eids_by_start(const ASS_Event *events, int *eids, int count)
+{
+    if (count < 2)
+        return;
+
+    bool fits_u32 = count >= 256;
+    if (fits_u32) {
+        for (int i = 0; i < count; i++) {
+            long long s = events[eids[i]].Start;
+            if (s < 0 || s > 0xFFFFFFFFLL) {
+                fits_u32 = false;
+                break;
+            }
+        }
+    }
+
+    if (fits_u32) {
+        int *tmp = malloc((size_t) count * sizeof(*tmp));
+        if (tmp) {
+            int *src = eids;
+            int *dst = tmp;
+            for (int shift = 0; shift < 32; shift += 8) {
+                size_t hist[256] = {0};
+                for (int i = 0; i < count; i++)
+                    hist[((uint32_t) events[src[i]].Start >> shift) & 0xFFu]++;
+                bool single_bucket = false;
+                for (int b = 0; b < 256; b++) {
+                    if (hist[b] == (size_t) count) {
+                        single_bucket = true;
+                        break;
+                    }
+                }
+                if (single_bucket)
+                    continue;
+                size_t sum = 0;
+                for (int b = 0; b < 256; b++) {
+                    size_t c = hist[b];
+                    hist[b] = sum;
+                    sum += c;
+                }
+                for (int i = 0; i < count; i++) {
+                    uint32_t bucket = ((uint32_t) events[src[i]].Start >> shift) & 0xFFu;
+                    dst[hist[bucket]++] = src[i];
+                }
+                int *swap = src;
+                src = dst;
+                dst = swap;
+            }
+            if (src != eids)
+                memcpy(eids, src, (size_t) count * sizeof(*eids));
+            free(tmp);
+            return;
+        }
+    }
+
+    size_t n = (size_t) count;
+    for (size_t i = n / 2; i-- > 0;)
+        sift_down_eids_by_start(events, eids, i, n);
+    for (size_t end = n - 1; end > 0; end--) {
+        int top = eids[0];
+        eids[0] = eids[end];
+        eids[end] = top;
+        sift_down_eids_by_start(events, eids, 0, end);
+    }
+}
+
+static void sort_active_eids(int *eids, int n)
+{
+    if (n < 2)
+        return;
+    if (n <= 32) {
+        for (int i = 1; i < n; i++) {
+            int v = eids[i];
+            int j = i;
+            while (j > 0 && eids[j - 1] > v) {
+                eids[j] = eids[j - 1];
+                j--;
+            }
+            eids[j] = v;
+        }
+        return;
+    }
+    size_t sz = (size_t) n;
+    for (size_t i = sz / 2; i-- > 0;) {
+        size_t root = i;
+        int v = eids[root];
+        for (;;) {
+            size_t child = 2 * root + 1;
+            if (child >= sz)
+                break;
+            if (child + 1 < sz && eids[child + 1] > eids[child])
+                child++;
+            if (eids[child] <= v)
+                break;
+            eids[root] = eids[child];
+            root = child;
+        }
+        eids[root] = v;
+    }
+    for (size_t end = sz - 1; end > 0; end--) {
+        int top = eids[0];
+        eids[0] = eids[end];
+        eids[end] = top;
+        size_t root = 0;
+        int v = eids[0];
+        for (;;) {
+            size_t child = 2 * root + 1;
+            if (child >= end)
+                break;
+            if (child + 1 < end && eids[child + 1] > eids[child])
+                child++;
+            if (eids[child] <= v)
+                break;
+            eids[root] = eids[child];
+            root = child;
+        }
+        eids[root] = v;
+    }
+}
+
+static bool ensure_event_blocks_cap(ASS_ParserPriv *parser_priv, int n_blocks)
+{
+    if (n_blocks <= parser_priv->event_block_cap)
+        return true;
+    long long *start = ass_realloc_array(parser_priv->event_block_start,
+                                         n_blocks, sizeof(*start));
+    if (!start)
+        return false;
+    parser_priv->event_block_start = start;
+    long long *end = ass_realloc_array(parser_priv->event_block_end,
+                                       n_blocks, sizeof(*end));
+    if (!end)
+        return false;
+    parser_priv->event_block_end = end;
+    long long *pmax = ass_realloc_array(parser_priv->event_block_prefix_max_end,
+                                        n_blocks, sizeof(*pmax));
+    if (!pmax)
+        return false;
+    parser_priv->event_block_prefix_max_end = pmax;
+    parser_priv->event_block_cap = n_blocks;
+    return true;
+}
 
 /**
  * \brief Bring the per-block event timing summaries up to date.
- * Only blocks at or after event_blocks_valid are recomputed, and nothing
- * is written to the track if the summaries are already current.
+ * Sorted tracks without long-duration outliers stay on the O(N) direct path
+ * with O(log N) binary-search bounds. Unsorted, interleaved, or watermark-
+ * bearing tracks build a Start-sorted index with outliers partitioned out.
  * \return false if the summaries could not be allocated
  */
 static bool update_event_blocks(ASS_Track *track)
@@ -4214,42 +4596,216 @@ static bool update_event_blocks(ASS_Track *track)
     ASS_ParserPriv *parser_priv = track->parser_priv;
     int n_events = track->n_events;
     // keep block arithmetic and skipping in ass_render_frame within int
-    if (n_events > INT_MAX - EVENT_BLOCK_SIZE)
+    if (n_events <= 0 || n_events > INT_MAX - EVENT_BLOCK_SIZE)
         return false;
-    if (parser_priv->event_blocks_valid == n_events)
-        return true;
-    int n_blocks = (n_events + EVENT_BLOCK_SIZE - 1) >> EVENT_BLOCK_SHIFT;
 
-    if (n_blocks > parser_priv->event_block_cap) {
-        long long *start = ass_realloc_array(parser_priv->event_block_start,
-                                             n_blocks, sizeof(*start));
-        if (!start)
-            return false;
-        parser_priv->event_block_start = start;
-        long long *end = ass_realloc_array(parser_priv->event_block_end,
-                                           n_blocks, sizeof(*end));
-        if (!end)
-            return false;
-        parser_priv->event_block_end = end;
-        parser_priv->event_block_cap = n_blocks;
+    if (!parser_priv->event_blocks_sorted &&
+            parser_priv->event_blocks_valid == n_events)
+        return true;
+
+    if (parser_priv->event_blocks_sorted &&
+            parser_priv->event_blocks_valid == parser_priv->event_sorted_total) {
+        if (n_events == parser_priv->event_sorted_total)
+            return true;
+        if (n_events > parser_priv->event_sorted_total) {
+            int tail = n_events - parser_priv->event_sorted_total;
+            if (tail < FFMAX(EVENT_SORT_MIN_EVENTS, parser_priv->event_sorted_total >> 3))
+                return true;
+        }
     }
 
-    int valid = FFMIN(parser_priv->event_blocks_valid, n_events);
-    for (int b = valid >> EVENT_BLOCK_SHIFT; b < n_blocks; b++) {
+    int n_blocks = (n_events + EVENT_BLOCK_SIZE - 1) >> EVENT_BLOCK_SHIFT;
+    if (!ensure_event_blocks_cap(parser_priv, n_blocks))
+        return false;
+
+    // Small tracks or direct-mode check: keep O(N) zero-overhead path when sorted
+    // without long-duration outliers.
+    if (n_events < EVENT_SORT_MIN_EVENTS || !parser_priv->event_blocks_sorted) {
+        int valid = parser_priv->event_blocks_sorted ?
+            0 : FFMIN(parser_priv->event_blocks_valid, n_events);
+        int start_b = valid >> EVENT_BLOCK_SHIFT;
+        long long run_max = start_b > 0 ?
+            parser_priv->event_block_prefix_max_end[start_b - 1] : LLONG_MIN;
+
+        for (int b = start_b; b < n_blocks; b++) {
+            int first = b << EVENT_BLOCK_SHIFT;
+            int last = FFMIN(first + EVENT_BLOCK_SIZE, n_events);
+            long long min_start = LLONG_MAX, max_end = LLONG_MIN;
+            for (int i = first; i < last; i++) {
+                ASS_Event *event = track->events + i;
+                long long end = event->Start + event->Duration;
+                min_start = FFMIN(min_start, event->Start);
+                max_end = FFMAX(max_end, end);
+            }
+            parser_priv->event_block_start[b] = min_start;
+            parser_priv->event_block_end[b] = max_end;
+            run_max = FFMAX(run_max, max_end);
+            parser_priv->event_block_prefix_max_end[b] = run_max;
+        }
+
+        bool mono = true;
+        long long global_min_start = parser_priv->event_block_start[0];
+        long long global_max_end = parser_priv->event_block_end[0];
+        for (int b = 1; b < n_blocks; b++) {
+            if (parser_priv->event_block_start[b] < parser_priv->event_block_start[b - 1])
+                mono = false;
+            global_min_start = FFMIN(global_min_start, parser_priv->event_block_start[b]);
+            global_max_end = FFMAX(global_max_end, parser_priv->event_block_end[b]);
+        }
+
+        bool need_sorted = false;
+        if (n_events >= EVENT_SORT_MIN_EVENTS) {
+            if (!mono) {
+                need_sorted = true;
+            } else if (global_max_end > global_min_start) {
+                uint64_t track_span =
+                    (uint64_t) global_max_end - (uint64_t) global_min_start;
+                uint64_t wide_thresh = track_span / 8;
+                if (wide_thresh > 0) {
+                    for (int b = 0; b < n_blocks; b++) {
+                        long long bs = parser_priv->event_block_start[b];
+                        long long be = parser_priv->event_block_end[b];
+                        if (be > bs &&
+                                ((uint64_t) be - (uint64_t) bs) > wide_thresh) {
+                            need_sorted = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!need_sorted) {
+            parser_priv->event_blocks_sorted = 0;
+            parser_priv->event_blocks_mono = mono ? 1 : 0;
+            parser_priv->event_sorted_count = 0;
+            parser_priv->event_sorted_total = 0;
+            parser_priv->event_outlier_count = 0;
+            parser_priv->event_blocks_valid = n_events;
+            return true;
+        }
+    }
+
+    // Build Start-sorted index with long-duration outliers partitioned out.
+    long long global_min_start = LLONG_MAX;
+    long long global_max_end = LLONG_MIN;
+    for (int i = 0; i < n_events; i++) {
+        ASS_Event *event = track->events + i;
+        long long end = event->Start + event->Duration;
+        global_min_start = FFMIN(global_min_start, event->Start);
+        global_max_end = FFMAX(global_max_end, end);
+    }
+
+    uint64_t track_span = (global_max_end > global_min_start) ?
+        ((uint64_t) global_max_end - (uint64_t) global_min_start) : 0;
+    uint64_t outlier_thresh = (track_span >= 16) ? (track_span / 16) : UINT64_MAX;
+
+    int n_outliers = 0;
+    if (outlier_thresh != UINT64_MAX) {
+        for (int i = 0; i < n_events; i++) {
+            long long dur = track->events[i].Duration;
+            if (dur > 0 && (uint64_t) dur > outlier_thresh)
+                n_outliers++;
+        }
+    }
+    if (n_outliers > (n_events >> 3))
+        n_outliers = 0;
+
+    int n_sorted = n_events - n_outliers;
+    if (n_sorted > parser_priv->event_sorted_cap) {
+        int *arr = ass_realloc_array(parser_priv->event_sorted_eids,
+                                     n_sorted, sizeof(*arr));
+        if (!arr)
+            return false;
+        parser_priv->event_sorted_eids = arr;
+        parser_priv->event_sorted_cap = n_sorted;
+    }
+    if (n_outliers > parser_priv->event_outlier_cap) {
+        int *arr = ass_realloc_array(parser_priv->event_outlier_eids,
+                                     n_outliers, sizeof(*arr));
+        if (!arr)
+            return false;
+        parser_priv->event_outlier_eids = arr;
+        parser_priv->event_outlier_cap = n_outliers;
+    }
+
+    int si = 0, oi = 0;
+    for (int i = 0; i < n_events; i++) {
+        long long dur = track->events[i].Duration;
+        if (n_outliers > 0 && dur > 0 && (uint64_t) dur > outlier_thresh)
+            parser_priv->event_outlier_eids[oi++] = i;
+        else
+            parser_priv->event_sorted_eids[si++] = i;
+    }
+    sort_eids_by_start(track->events, parser_priv->event_sorted_eids, si);
+
+    int sorted_blocks = (si + EVENT_BLOCK_SIZE - 1) >> EVENT_BLOCK_SHIFT;
+    if (sorted_blocks > 0 && !ensure_event_blocks_cap(parser_priv, sorted_blocks))
+        return false;
+
+    long long run_max = LLONG_MIN;
+    for (int b = 0; b < sorted_blocks; b++) {
         int first = b << EVENT_BLOCK_SHIFT;
-        int last = FFMIN(first + EVENT_BLOCK_SIZE, n_events);
+        int last = FFMIN(first + EVENT_BLOCK_SIZE, si);
         long long min_start = LLONG_MAX, max_end = LLONG_MIN;
-        for (int i = first; i < last; i++) {
-            ASS_Event *event = track->events + i;
-            // same expression as the activity check in ass_render_frame
+        for (int j = first; j < last; j++) {
+            ASS_Event *event = track->events + parser_priv->event_sorted_eids[j];
             long long end = event->Start + event->Duration;
             min_start = FFMIN(min_start, event->Start);
             max_end = FFMAX(max_end, end);
         }
         parser_priv->event_block_start[b] = min_start;
         parser_priv->event_block_end[b] = max_end;
+        run_max = FFMAX(run_max, max_end);
+        parser_priv->event_block_prefix_max_end[b] = run_max;
     }
+
+    parser_priv->event_blocks_sorted = 1;
+    parser_priv->event_blocks_mono = 1;
+    parser_priv->event_sorted_count = si;
+    parser_priv->event_outlier_count = oi;
+    parser_priv->event_sorted_total = n_events;
     parser_priv->event_blocks_valid = n_events;
+    return true;
+}
+
+static inline int find_first_active_block(const long long *prefix_max_end,
+                                          int n_blocks, long long now)
+{
+    int lo = 0, hi = n_blocks;
+    while (lo < hi) {
+        int mid = lo + ((hi - lo) >> 1);
+        if (prefix_max_end[mid] <= now)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+static inline int find_end_active_block(const long long *block_start,
+                                        int lo, int n_blocks, long long now)
+{
+    int hi = n_blocks;
+    while (lo < hi) {
+        int mid = lo + ((hi - lo) >> 1);
+        if (block_start[mid] <= now)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+static inline bool push_active_eid(ASS_Renderer *priv, int *n_active, int eid)
+{
+    if (*n_active >= priv->active_eids_cap) {
+        int cap = priv->active_eids_cap ? priv->active_eids_cap * 2 : 256;
+        if (!ASS_REALLOC_ARRAY(priv->active_eids, cap))
+            return false;
+        priv->active_eids_cap = cap;
+    }
+    priv->active_eids[(*n_active)++] = eid;
     return true;
 }
 
@@ -4370,27 +4926,106 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
     ASS_ParserPriv *parser_priv = track->parser_priv;
     bool use_blocks = update_event_blocks(track);
     int cnt = 0;
-    for (int i = 0; i < track->n_events; i++) {
-        // skip whole blocks without any event active at now
-        if (use_blocks && !(i & (EVENT_BLOCK_SIZE - 1))) {
-            int b = i >> EVENT_BLOCK_SHIFT;
-            int n_blocks =
-                (track->n_events + EVENT_BLOCK_SIZE - 1) >> EVENT_BLOCK_SHIFT;
-            while (b < n_blocks && (parser_priv->event_block_start[b] > now ||
-                                    parser_priv->event_block_end[b] <= now))
-                b++;
-            if (b == n_blocks)
-                break;
-            i = b << EVENT_BLOCK_SHIFT;
+    if (use_blocks && parser_priv->event_blocks_sorted) {
+        int n_sorted = parser_priv->event_sorted_count;
+        int n_blocks = (n_sorted + EVENT_BLOCK_SIZE - 1) >> EVENT_BLOCK_SHIFT;
+        int b_start = find_first_active_block(
+            parser_priv->event_block_prefix_max_end, n_blocks, now);
+        int b_end = find_end_active_block(
+            parser_priv->event_block_start, b_start, n_blocks, now);
+
+        int n_active = 0;
+        bool ok = true;
+        for (int b = b_start; b < b_end && ok; b++) {
+            if (parser_priv->event_block_start[b] > now ||
+                    parser_priv->event_block_end[b] <= now)
+                continue;
+            int first = b << EVENT_BLOCK_SHIFT;
+            int last = FFMIN(first + EVENT_BLOCK_SIZE, n_sorted);
+            for (int j = first; j < last; j++) {
+                int eid = parser_priv->event_sorted_eids[j];
+                ASS_Event *event = track->events + eid;
+                if ((event->Start <= now) &
+                        (now < (event->Start + event->Duration))) {
+                    if (!push_active_eid(priv, &n_active, eid)) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
         }
-        ASS_Event *event = track->events + i;
-        // & instead of && lets compilers that keep it branchless (e.g. gcc)
-        // take a single, rarely taken branch: Start <= now on its own is
-        // unpredictable for events that are not in time order
-        if ((event->Start <= now)
-            & (now < (event->Start + event->Duration))) {
-            if (!render_event_images(priv, event, &cnt))
-                break;
+        for (int j = 0; j < parser_priv->event_outlier_count && ok; j++) {
+            int eid = parser_priv->event_outlier_eids[j];
+            ASS_Event *event = track->events + eid;
+            if ((event->Start <= now) &
+                    (now < (event->Start + event->Duration))) {
+                if (!push_active_eid(priv, &n_active, eid)) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        for (int eid = parser_priv->event_sorted_total;
+                eid < track->n_events && ok; eid++) {
+            ASS_Event *event = track->events + eid;
+            if ((event->Start <= now) &
+                    (now < (event->Start + event->Duration))) {
+                if (!push_active_eid(priv, &n_active, eid)) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (ok) {
+            sort_active_eids(priv->active_eids, n_active);
+            for (int a = 0; a < n_active; a++) {
+                if (!render_event_images(priv, track->events + priv->active_eids[a], &cnt))
+                    break;
+            }
+        } else {
+            for (int i = 0; i < track->n_events; i++) {
+                ASS_Event *event = track->events + i;
+                if ((event->Start <= now) &
+                        (now < (event->Start + event->Duration))) {
+                    if (!render_event_images(priv, event, &cnt))
+                        break;
+                }
+            }
+        }
+    } else if (use_blocks) {
+        int n_blocks =
+            (track->n_events + EVENT_BLOCK_SIZE - 1) >> EVENT_BLOCK_SHIFT;
+        int b_start = find_first_active_block(
+            parser_priv->event_block_prefix_max_end, n_blocks, now);
+        int b_end = parser_priv->event_blocks_mono ?
+            find_end_active_block(parser_priv->event_block_start, b_start, n_blocks, now) :
+            n_blocks;
+        bool stop = false;
+        for (int b = b_start; b < b_end && !stop; b++) {
+            if (parser_priv->event_block_start[b] > now ||
+                    parser_priv->event_block_end[b] <= now)
+                continue;
+            int first = b << EVENT_BLOCK_SHIFT;
+            int last = FFMIN(first + EVENT_BLOCK_SIZE, track->n_events);
+            for (int i = first; i < last; i++) {
+                ASS_Event *event = track->events + i;
+                if ((event->Start <= now) &
+                        (now < (event->Start + event->Duration))) {
+                    if (!render_event_images(priv, event, &cnt)) {
+                        stop = true;
+                        break;
+                    }
+                }
+            }
+        }
+    } else {
+        for (int i = 0; i < track->n_events; i++) {
+            ASS_Event *event = track->events + i;
+            if ((event->Start <= now) &
+                    (now < (event->Start + event->Duration))) {
+                if (!render_event_images(priv, event, &cnt))
+                    break;
+            }
         }
     }
 
@@ -4403,8 +5038,12 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
                 ass_prune_events(track, deadline);
             } else {
                 int expired_block_events = 0;
-                if (parser_priv->event_blocks_valid == track->n_events) {
-                    int n_blocks = track->n_events >> EVENT_BLOCK_SHIFT;
+                if (parser_priv->event_blocks_valid == track->n_events ||
+                        (parser_priv->event_blocks_sorted &&
+                         parser_priv->event_blocks_valid == parser_priv->event_sorted_total)) {
+                    int indexed_n = parser_priv->event_blocks_sorted ?
+                        parser_priv->event_sorted_count : track->n_events;
+                    int n_blocks = indexed_n >> EVENT_BLOCK_SHIFT;
                     int b = 0;
                     while (b < n_blocks && parser_priv->event_block_end[b] < deadline)
                         b++;

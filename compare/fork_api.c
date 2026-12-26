@@ -1443,6 +1443,412 @@ static void test_core_perf_invariants(void)
     free(sbuf);
 }
 
+static int verify_atlas_exact(const ASS_Atlas *atlas, const ASS_Image *images,
+                              int max_size, int pad, const char *what)
+{
+    if (!atlas) {
+        CHECK(0, "%s: atlas is NULL", what);
+        return 0;
+    }
+    const int tile = max_size - 2 * pad;
+    const size_t page_size = (size_t) atlas->width * atlas->height;
+    int inst_idx = 0;
+
+    for (const ASS_Image *img = images; img; img = img->next) {
+        if (img->w <= 0 || img->h <= 0 || !img->bitmap || (img->color & 0xFF) == 0xFF)
+            continue;
+        for (int ty = 0; ty < img->h; ty += tile) {
+            int th = img->h - ty < tile ? img->h - ty : tile;
+            for (int tx = 0; tx < img->w; tx += tile) {
+                int tw = img->w - tx < tile ? img->w - tx : tile;
+                if (inst_idx >= atlas->n_instances) {
+                    CHECK(0, "%s: missing instance %d", what, inst_idx);
+                    return 0;
+                }
+                const ASS_AtlasInstance *inst = &atlas->instances[inst_idx++];
+                if (inst->dst_x != img->dst_x + tx || inst->dst_y != img->dst_y + ty ||
+                        inst->w != tw || inst->h != th || inst->color != img->color ||
+                        inst->page < 0 || inst->page >= atlas->n_pages ||
+                        inst->atlas_x < pad || inst->atlas_y < pad ||
+                        inst->atlas_x + tw + pad > atlas->width ||
+                        inst->atlas_y + th + pad > atlas->height) {
+                    CHECK(0, "%s: bad instance %d rect/bounds", what, inst_idx - 1);
+                    return 0;
+                }
+                const unsigned char *page = atlas->buffer + (size_t) inst->page * page_size;
+                for (int r = 0; r < th; r++) {
+                    const unsigned char *dst = page + (size_t) (inst->atlas_y + r) * atlas->width + inst->atlas_x;
+                    const unsigned char *src = img->bitmap + (ptrdiff_t) (ty + r) * img->stride + tx;
+                    if (memcmp(dst, src, (size_t) tw) != 0) {
+                        CHECK(0, "%s: pixel mismatch at inst %d row %d", what, inst_idx - 1, r);
+                        return 0;
+                    }
+                }
+                // Verify padding border around each instance is zero.
+                if (pad > 0) {
+                    for (int r = -pad; r < th + pad; r++) {
+                        const unsigned char *row = page + (size_t) (inst->atlas_y + r) * atlas->width;
+                        if (r < 0 || r >= th) {
+                            for (int c = -pad; c < tw + pad; c++) {
+                                if (row[inst->atlas_x + c] != 0) {
+                                    CHECK(0, "%s: non-zero vertical pad at inst %d", what, inst_idx - 1);
+                                    return 0;
+                                }
+                            }
+                        } else {
+                            for (int c = -pad; c < 0; c++) {
+                                if (row[inst->atlas_x + c] != 0) {
+                                    CHECK(0, "%s: non-zero left pad at inst %d", what, inst_idx - 1);
+                                    return 0;
+                                }
+                            }
+                            for (int c = tw; c < tw + pad; c++) {
+                                if (row[inst->atlas_x + c] != 0) {
+                                    CHECK(0, "%s: non-zero right pad at inst %d", what, inst_idx - 1);
+                                    return 0;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    CHECK(inst_idx == atlas->n_instances, "%s: instance count %d != %d",
+          what, inst_idx, atlas->n_instances);
+    return inst_idx == atlas->n_instances;
+}
+
+static void test_atlas_incremental_and_dedup(void)
+{
+    // 1. Incremental static + dynamic packing with GPU shadow texture synced ONLY via dirty_bands
+    const char *script =
+        "[Script Info]\nPlayResX: 640\nPlayResY: 360\nScaledBorderAndShadow: yes\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+        "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+        "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+        "MarginL, MarginR, MarginV, Encoding\n"
+        "Style: S,Noto Sans,28,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
+        "0,0,0,0,100,100,0,0,1,2,1,7,10,10,10,1\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:00.00,0:00:10.00,S,,0,0,0,,{\\pos(10,10)}Static Banner Alpha 1\n"
+        "Dialogue: 0,0:00:00.00,0:00:10.00,S,,0,0,0,,{\\pos(10,50)}Static Banner Beta 2\n"
+        "Dialogue: 0,0:00:00.00,0:00:10.00,S,,0,0,0,,{\\pos(10,90)}Static Banner Gamma 3\n"
+        "Dialogue: 0,0:00:00.00,0:00:10.00,S,,0,0,0,,{\\pos(10,130)}Static Banner Delta 4\n"
+        "Dialogue: 0,0:00:00.00,0:00:10.00,S,,0,0,0,,{\\pos(10,170)}Static Banner Epsilon 5\n"
+        "Dialogue: 0,0:00:00.00,0:00:10.00,S,,0,0,0,,{\\pos(10,210)}Static Banner Zeta 6\n"
+        "Dialogue: 1,0:00:00.00,0:00:05.00,S,,0,0,0,,{\\pos(520,300)\\t(0,5000,\\fscx160\\fscy160)}X\n"
+        "Dialogue: 1,0:00:02.00,0:00:03.00,S,,0,0,0,,{\\pos(400,300)\\t(0,1000,\\fscx140)}YY\n";
+
+    ASS_Track *track = parse(script, strlen(script));
+    const int pads[] = { 0, 1, 3 };
+    const int max_sizes[] = { 1024, 256 };
+
+    for (size_t ms = 0; ms < sizeof(max_sizes) / sizeof(max_sizes[0]); ms++) {
+        for (size_t pi = 0; pi < sizeof(pads) / sizeof(pads[0]); pi++) {
+            int max_size = max_sizes[ms];
+            int pad = pads[pi];
+            ASS_Renderer *r = new_renderer(library);
+            unsigned char *shadow = NULL;
+            int sh_w = 0, sh_h = 0, sh_pages = 0;
+
+            const long long times[] = { 0, 500, 1000, 2200, 2500, 3500, 6000, 6500, 500 };
+            int incremental_partial_dirty = 0;
+            for (size_t ti = 0; ti < sizeof(times) / sizeof(times[0]); ti++) {
+                ASS_Image *img = ass_render_frame(r, track, times[ti], NULL);
+                const ASS_Atlas *a = ass_frame_pack_atlas(r, img, max_size, pad, 32);
+                char label[128];
+                snprintf(label, sizeof(label), "incr ms=%d pad=%d t=%lld", max_size, pad, times[ti]);
+                verify_atlas_exact(a, img, max_size, pad, label);
+
+                size_t page_sz = (size_t) a->width * a->height;
+                size_t total_sz = page_sz * a->n_pages;
+                int n_bands = ass_frame_atlas_dirty_bands(r, NULL, 0);
+                ASS_AtlasDirtyBand bands[32];
+                int got = ass_frame_atlas_dirty_bands(r, bands, 32);
+                CHECK(got == n_bands && n_bands <= 32, "%s: dirty band count %d/%d", label, got, n_bands);
+
+                if (!shadow || sh_w != a->width || sh_h != a->height) {
+                    free(shadow);
+                    shadow = xmalloc(total_sz ? total_sz : 1);
+                    memcpy(shadow, a->buffer, total_sz);
+                    sh_w = a->width;
+                    sh_h = a->height;
+                    sh_pages = a->n_pages;
+                } else {
+                    if (a->n_pages > sh_pages) {
+                        shadow = xrealloc(shadow, total_sz);
+                        memset(shadow + (size_t) sh_pages * page_sz, 0,
+                               (size_t) (a->n_pages - sh_pages) * page_sz);
+                    }
+                    sh_pages = a->n_pages;
+                    size_t dirty_bytes = 0;
+                    for (int b = 0; b < n_bands; b++) {
+                        CHECK(bands[b].page >= 0 && bands[b].page < a->n_pages &&
+                              bands[b].y >= 0 && bands[b].height > 0 &&
+                              bands[b].y + bands[b].height <= a->height,
+                              "%s: invalid band %d", label, b);
+                        size_t off = (size_t) bands[b].page * page_sz +
+                                     (size_t) bands[b].y * a->width;
+                        size_t len = (size_t) bands[b].height * a->width;
+                        memcpy(shadow + off, a->buffer + off, len);
+                        dirty_bytes += len;
+                    }
+                    if (a->pixels_changed && dirty_bytes < total_sz)
+                        incremental_partial_dirty++;
+                    CHECK(memcmp(shadow, a->buffer, total_sz) == 0,
+                          "%s: shadow synced via dirty_bands != atlas buffer", label);
+                }
+            }
+            CHECK(incremental_partial_dirty > 0,
+                  "expected incremental partial dirty updates (ms=%d pad=%d)", max_size, pad);
+
+            // Reset must clear state and force full repack on next call.
+            ass_frame_atlas_reset(r);
+            CHECK(ass_frame_atlas_dirty_bands(r, NULL, 0) == 0, "dirty bands after reset");
+            ASS_Image *img_after = ass_render_frame(r, track, 500, NULL);
+            const ASS_Atlas *a_after = ass_frame_pack_atlas(r, img_after, max_size, pad, 32);
+            CHECK(a_after && a_after->pixels_changed == 1 && a_after->instances_changed == 1,
+                  "full repack after reset");
+            CHECK(ass_frame_atlas_dirty_bands(r, NULL, 0) == a_after->n_pages,
+                  "all pages dirty after reset");
+            verify_atlas_exact(a_after, img_after, max_size, pad, "after reset");
+
+            free(shadow);
+            ass_renderer_done(r);
+        }
+    }
+    ass_free_track(track);
+
+    // 2. Particle deduplication: 80 identical particle glyphs sharing cached bitmaps
+    size_t cap = 32768, off = 0;
+    char *pbuf = xmalloc(cap);
+    off += (size_t) snprintf(pbuf + off, cap - off,
+        "[Script Info]\nPlayResX: 640\nPlayResY: 360\nScaledBorderAndShadow: yes\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+        "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+        "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+        "MarginL, MarginR, MarginV, Encoding\n"
+        "Style: P,Noto Sans,24,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,"
+        "0,0,0,0,100,100,0,0,1,2,0,7,10,10,10,1\n"
+        "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n");
+    for (int i = 0; i < 80; i++) {
+        off += (size_t) snprintf(pbuf + off, cap - off,
+            "Dialogue: 0,0:00:00.00,0:00:05.00,P,,0,0,0,,{\\pos(%d,%d)\\c&H%06X&}*\n",
+            10 + (i % 16) * 36, 10 + (i / 16) * 50, (unsigned) (i * 0x030507 & 0xFFFFFF));
+    }
+    ASS_Track *pt = parse(pbuf, off);
+    free(pbuf);
+    ASS_Renderer *pr = new_renderer(library);
+    ASS_Image *pimg = ass_render_frame(pr, pt, 1000, NULL);
+    const ASS_Atlas *pa = ass_frame_pack_atlas(pr, pimg, 1024, 1, 8);
+    verify_atlas_exact(pa, pimg, 1024, 1, "particle dedup");
+    CHECK(pa && pa->n_instances >= 80, "particle dedup instance count %d", pa ? pa->n_instances : -1);
+    // All 80 particles share the same small glyph bitmaps, so total atlas area stays tiny!
+    CHECK(pa && pa->n_pages == 1 && (size_t) pa->width * pa->height < 32768,
+          "particle dedup did not compact atlas (%dx%d x %d)",
+          pa ? pa->width : 0, pa ? pa->height : 0, pa ? pa->n_pages : 0);
+    ass_renderer_done(pr);
+    ass_free_track(pt);
+
+    // 3. 100% unique images including wide full-width single-memcpy path (pad == 0)
+    unsigned char raw_bmp[64 * 16];
+    for (size_t i = 0; i < sizeof(raw_bmp); i++)
+        raw_bmp[i] = (unsigned char) ((i * 37 + 13) & 0xFF);
+    ASS_Image single = {
+        .w = 64, .h = 16, .stride = 64, .bitmap = raw_bmp,
+        .color = 0x11223300u, .dst_x = 5, .dst_y = 7, .next = NULL,
+    };
+    ASS_Renderer *ur = new_renderer(library);
+    const ASS_Atlas *ua = ass_frame_pack_atlas(ur, &single, 256, 0, 4);
+    verify_atlas_exact(ua, &single, 256, 0, "unique fast memcpy");
+    ass_renderer_done(ur);
+}
+
+static void test_unsorted_and_watermark_event_blocks(void)
+{
+    const char *header =
+        "[Script Info]\nPlayResX: 640\nPlayResY: 360\nScaledBorderAndShadow: yes\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+        "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+        "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+        "MarginL, MarginR, MarginV, Encoding\n"
+        "Style: S,Noto Sans,18,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
+        "0,0,0,0,100,100,0,0,1,1,0,7,10,10,10,1\n"
+        "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
+
+    // Build 3 adversarial 1200-event tracks:
+    //   mode 0: reversed Start order
+    //   mode 1: interleaved forward + backward streams
+    //   mode 2: sorted + scattered full-timeline watermarks + duplicate ReadOrder
+    const int N = 1200;
+    int *all_eids = xmalloc((size_t) N * sizeof(int));
+    for (int i = 0; i < N; i++)
+        all_eids[i] = i;
+
+    for (int mode = 0; mode < 3; mode++) {
+        ASS_Track *t = parse(header, strlen(header));
+        for (int i = 0; i < N; i++) {
+            int eid = ass_alloc_event(t);
+            ASS_Event *ev = &t->events[eid];
+            ev->Style = 1;
+            ev->Layer = i % 3;
+            // Mode 2 tests duplicate ReadOrder tie-breaking too!
+            ev->ReadOrder = (mode == 2) ? (i / 4) : i;
+            if (mode == 0) {
+                ev->Start = (long long) (N - 1 - i) * 50;
+                ev->Duration = 120;
+            } else if (mode == 1) {
+                ev->Start = (i & 1) ? (long long) (N - 1 - i) * 50 : (long long) i * 50;
+                ev->Duration = 140;
+            } else {
+                if (i == 0 || i == 300 || i == 700 || i == 1100) {
+                    ev->Start = 0;
+                    ev->Duration = (long long) N * 60;
+                } else {
+                    ev->Start = (long long) i * 50;
+                    ev->Duration = 120;
+                }
+            }
+            char txt[96];
+            snprintf(txt, sizeof(txt), "{\\pos(%d,%d)}E%d",
+                     10 + (i % 10) * 55, 10 + ((i / 10) % 10) * 30, i);
+            ev->Text = strdup(txt);
+            ev->Name = strdup("");
+            ev->Effect = strdup("");
+        }
+
+        ASS_Renderer *r_fast = new_renderer(library);
+        ASS_Renderer *r_ref = new_renderer(library);
+        const long long sample_times[] = { 0, 250, 15000, 29990, 30000, 45000, 59900, 65000 };
+        for (size_t ti = 0; ti < sizeof(sample_times) / sizeof(sample_times[0]); ti++) {
+            long long now = sample_times[ti];
+            ASS_Image *ia = ass_render_frame(r_fast, t, now, NULL);
+            ASS_Image *ib = ass_render_events(r_ref, t, all_eids, N, now, 0, NULL);
+            CHECK(same_images(ia, ib),
+                  "event_blocks mode %d mismatch at t=%lld", mode, now);
+        }
+
+        // Test streaming out-of-order append + ass_track_events_modified
+        for (int extra = 0; extra < 16; extra++) {
+            int eid = ass_alloc_event(t);
+            ASS_Event *ev = &t->events[eid];
+            ev->Style = 1;
+            ev->Start = 14950 + extra * 10;
+            ev->Duration = 200;
+            ev->ReadOrder = eid;
+            ev->Text = strdup("{\\pos(20,300)}Tail");
+            ev->Name = strdup("");
+            ev->Effect = strdup("");
+        }
+        int *all_plus = xmalloc((size_t) t->n_events * sizeof(int));
+        for (int i = 0; i < t->n_events; i++)
+            all_plus[i] = i;
+        ASS_Image *ia2 = ass_render_frame(r_fast, t, 15000, NULL);
+        ASS_Image *ib2 = ass_render_events(r_ref, t, all_plus, t->n_events, 15000, 0, NULL);
+        CHECK(same_images(ia2, ib2), "event_blocks mode %d tail append mismatch", mode);
+        free(all_plus);
+
+        // Test prune_events on sorted/outlier track
+        ass_configure_prune(t, 0);
+        ass_render_frame(r_fast, t, 30000, NULL);
+        ass_prune_events(t, 30000);
+        int *after_eids = xmalloc((size_t) (t->n_events + 1) * sizeof(int));
+        for (int i = 0; i < t->n_events; i++)
+            after_eids[i] = i;
+        ASS_Image *ia3 = ass_render_frame(r_fast, t, 45000, NULL);
+        ASS_Image *ib3 = ass_render_events(r_ref, t, after_eids, t->n_events, 45000, 0, NULL);
+        CHECK(same_images(ia3, ib3), "event_blocks mode %d post-prune mismatch", mode);
+        free(after_eids);
+
+        ass_renderer_done(r_fast);
+        ass_renderer_done(r_ref);
+        ass_free_track(t);
+    }
+    free(all_eids);
+}
+
+static void test_mt_evcache_and_parallel_raster_iclip(void)
+{
+    // 1. MT event_cache starvation regression: event 0 animates every frame while
+    //    events 1..24 stay static. Also test >64 color runs (200 runs -> RUN_BATCH_CAPACITY=512),
+    //    parallel bitmap rasterization, and parallel \iclip!
+    size_t cap = 65536, off = 0;
+    char *sbuf = xmalloc(cap);
+    off += (size_t) snprintf(sbuf + off, cap - off,
+        "[Script Info]\nPlayResX: 640\nPlayResY: 360\nScaledBorderAndShadow: yes\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+        "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+        "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+        "MarginL, MarginR, MarginV, Encoding\n"
+        "Style: S,Noto Sans,24,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
+        "0,0,0,0,100,100,0,0,1,2,1,7,10,10,10,1\n"
+        "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:00.00,0:00:05.00,S,,0,0,0,,{\\pos(10,10)\\t(0,5000,\\fscx175\\fscy175)\\blur2}Anim0\n");
+
+    for (int i = 1; i <= 24; i++) {
+        off += (size_t) snprintf(sbuf + off, cap - off,
+            "Dialogue: 0,0:00:00.00,0:00:05.00,S,,0,0,0,,{\\pos(%d,%d)\\blur1}StaticLine%02d\n",
+            20 + (i % 4) * 140, 40 + (i / 4) * 35, i);
+    }
+
+    // Event with 140 color runs (>64 old RUN_BATCH_CAPACITY)
+    off += (size_t) snprintf(sbuf + off, cap - off,
+        "Dialogue: 1,0:00:00.00,0:00:05.00,S,,0,0,0,,{\\pos(10,270)}");
+    for (int i = 0; i < 140; i++)
+        off += (size_t) snprintf(sbuf + off, cap - off,
+            "{\\c&H%02X%02X%02X&}%c", (i * 17) & 0xFF, (i * 31) & 0xFF, (i * 53) & 0xFF, 'A' + (i % 26));
+    off += (size_t) snprintf(sbuf + off, cap - off, "\n");
+
+    // Multiple \iclip events to exercise parallel imul_bitmaps
+    for (int i = 0; i < 8; i++) {
+        off += (size_t) snprintf(sbuf + off, cap - off,
+            "Dialogue: 2,0:00:00.00,0:00:05.00,S,,0,0,0,,"
+            "{\\pos(%d,%d)\\iclip(m 0 0 l 640 0 640 %d 0 %d)\\blur2}InverseClipped %d\n",
+            30 + i * 20, 290 + (i % 3) * 20, 300 + i * 5, 310 + i * 5, i);
+    }
+
+    ASS_Track *ta = parse(sbuf, off);
+    ASS_Track *tb = parse(sbuf, off);
+    free(sbuf);
+
+    ASS_Renderer *serial = new_renderer(library);
+    ASS_Renderer *parallel = new_renderer(library);
+    DispatchProbe probe = {0};
+    ass_set_frame_dispatch(parallel, reverse_dispatch, &probe);
+
+    const long long times[] = { 0, 200, 400, 600, 800, 1000 };
+    unsigned first_frame_calls = 0;
+    for (size_t i = 0; i < sizeof(times) / sizeof(times[0]); i++) {
+        probe.calls = 0;
+        int ca = 0, cb = 0;
+        ASS_Image *ia = ass_render_frame(serial, ta, times[i], &ca);
+        ASS_Image *ib = ass_render_frame(parallel, tb, times[i], &cb);
+        CHECK(ca == cb && same_images(ia, ib),
+              "mt evcache/raster/iclip parity at t=%lld", times[i]);
+        if (i == 0)
+            first_frame_calls = probe.calls;
+    }
+    CHECK(first_frame_calls > 0, "expected parallel dispatch calls on cold frame");
+    // Also verify clean fallback when dispatcher fails mid-batch
+    probe.fail = 1;
+    for (size_t i = 0; i < 3; i++) {
+        ASS_Image *ia = ass_render_frame(serial, ta, 1200 + (long long) i * 100, NULL);
+        ASS_Image *ib = ass_render_frame(parallel, tb, 1200 + (long long) i * 100, NULL);
+        CHECK(same_images(ia, ib), "mt raster/iclip fail fallback at %zu", i);
+    }
+
+    ass_renderer_done(parallel);
+    ass_renderer_done(serial);
+    ass_free_track(ta);
+    ass_free_track(tb);
+}
+
 int main(int argc, char *argv[])
 {
     if (argc > 1)
@@ -1469,6 +1875,9 @@ int main(int argc, char *argv[])
     test_frame_dispatch();
     test_add_font_ref();
     test_core_perf_invariants();
+    test_atlas_incremental_and_dedup();
+    test_unsorted_and_watermark_event_blocks();
+    test_mt_evcache_and_parallel_raster_iclip();
 
     ass_renderer_done(renderer);
     ass_library_done(library);

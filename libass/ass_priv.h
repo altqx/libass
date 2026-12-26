@@ -71,11 +71,22 @@ struct parser_priv {
     int prune_deferred;
 
     // [min Start, max Start + Duration] of each block of EVENT_BLOCK_SIZE
-    // consecutive events, used by ass_render_frame to skip inactive events
+    // consecutive events (in track order, or in event_sorted_eids order when
+    // event_blocks_sorted is set), used by ass_render_frame to skip inactive events
     long long *event_block_start;
     long long *event_block_end;
+    long long *event_block_prefix_max_end;
     int event_block_cap;    // allocated size in blocks
     int event_blocks_valid; // summaries are current for events [0, valid)
+    int *event_sorted_eids; // non-outlier event indices sorted by Start
+    int event_sorted_cap;
+    int event_sorted_count; // number of events in event_sorted_eids
+    int event_sorted_total; // total events [0, total) covered by sorted+outlier
+    int *event_outlier_eids;// long-duration outlier event indices
+    int event_outlier_cap;
+    int event_outlier_count;
+    int event_blocks_sorted;// 1 if using event_sorted_eids + event_outlier_eids
+    int event_blocks_mono;  // 1 if event_block_start[] is non-decreasing
 
     // lazy open-addressed style name -> last sid hash table
     int *style_hash;

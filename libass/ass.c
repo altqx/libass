@@ -77,6 +77,9 @@ void ass_free_track(ASS_Track *track)
         free(track->parser_priv->fontdata);
         free(track->parser_priv->event_block_start);
         free(track->parser_priv->event_block_end);
+        free(track->parser_priv->event_block_prefix_max_end);
+        free(track->parser_priv->event_sorted_eids);
+        free(track->parser_priv->event_outlier_eids);
         free(track->parser_priv->style_hash);
         free(track->parser_priv);
         track->parser_priv = NULL;
