@@ -88,6 +88,9 @@ void ass_free_track(ASS_Track *track)
         free(track->parser_priv->event_block_start);
         free(track->parser_priv->event_block_end);
         free(track->parser_priv->event_block_min_end);
+        free(track->parser_priv->event_block_prefix_max_end);
+        free(track->parser_priv->event_sorted_eids);
+        free(track->parser_priv->event_outlier_eids);
         free(track->parser_priv->style_hash);
         free(track->parser_priv->compiled_event_format_str);
         free(track->parser_priv->event_field_ids);
@@ -152,6 +155,10 @@ static void compact_events_to_base(ASS_Track *track)
     track->max_events = pp->events_alloc_cap;
     pp->events_head_offset = 0;
     pp->event_blocks_valid = 0;
+    pp->event_blocks_sorted = 0;
+    pp->event_sorted_count = 0;
+    pp->event_sorted_total = 0;
+    pp->event_outlier_count = 0;
 }
 
 /// \brief Allocate a new event struct
@@ -2078,8 +2085,13 @@ void ass_flush_events(ASS_Track *track)
             pp->events_head_offset = 0;
         }
     }
-    if (pp)
+    if (pp) {
         pp->event_blocks_valid = 0;
+        pp->event_blocks_sorted = 0;
+        pp->event_sorted_count = 0;
+        pp->event_sorted_total = 0;
+        pp->event_outlier_count = 0;
+    }
 }
 
 void ass_track_events_modified(ASS_Track *track, int first_eid)
@@ -2087,6 +2099,14 @@ void ass_track_events_modified(ASS_Track *track, int first_eid)
     ASS_ParserPriv *parser_priv = track->parser_priv;
     if (!parser_priv)
         return;
+    if (parser_priv->event_blocks_sorted) {
+        parser_priv->event_blocks_sorted = 0;
+        parser_priv->event_sorted_count = 0;
+        parser_priv->event_sorted_total = 0;
+        parser_priv->event_outlier_count = 0;
+        parser_priv->event_blocks_valid = 0;
+        return;
+    }
     int head = ass_events_head_offset(track);
     int abs_eid = head + FFMAX(first_eid, 0);
     if (abs_eid < parser_priv->event_blocks_valid)
@@ -2275,6 +2295,10 @@ static void recompute_head_block(ASS_Track *track)
     pp->event_block_start[hb] = ms;
     pp->event_block_end[hb] = me;
     pp->event_block_min_end[hb] = mine;
+    if (hb + 1 < ((pp->event_blocks_valid + EVENT_BLOCK_SIZE - 1) >> EVENT_BLOCK_SHIFT) &&
+        ms > pp->event_block_start[hb + 1]) {
+        pp->event_blocks_mono = 0;
+    }
 }
 
 void ass_prune_events(ASS_Track *track, long long deadline)
@@ -2294,8 +2318,8 @@ void ass_prune_events(ASS_Track *track, long long deadline)
     ASS_Event *events = track->events;
     bool can_prefix_shift = ass_events_are_managed(track);
 
-    // Block-accelerated path for large tracks (>= 256 events)
-    if (old_n_events >= 256 && ass_update_event_blocks(track)) {
+    // Block-accelerated path for large tracks (>= 256 events, direct-order blocks)
+    if (old_n_events >= 256 && ass_update_event_blocks(track) && !pp->event_blocks_sorted) {
         int head = can_prefix_shift ? pp->events_head_offset : 0;
         int abs_end = head + old_n_events;
         int b0 = head >> EVENT_BLOCK_SHIFT;

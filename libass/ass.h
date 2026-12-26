@@ -955,6 +955,45 @@ const ASS_Atlas *ass_frame_pack_atlas(ASS_Renderer *priv, ASS_Image *images,
 void ass_frame_atlas_reset(ASS_Renderer *priv);
 
 /*
+ * Incremental atlas dirty-region query (fork extension).
+ *
+ * LIBASS_HAS_ATLAS_DIRTY_REGIONS is defined if ass_frame_atlas_dirty_bands()
+ * is available.
+ */
+#define LIBASS_HAS_ATLAS_DIRTY_REGIONS 1
+
+/**
+ * \brief One modified horizontal row band on a packed atlas page.
+ *
+ * Describes a contiguous vertical range [y, y + height) of full-width rows
+ * on page that changed since the previous successful ass_frame_pack_atlas()
+ * call on the same renderer, allowing a GPU consumer to upload only the
+ * modified rows instead of the entire atlas volume.
+ */
+typedef struct ass_atlas_dirty_band {
+    int page;                   // Page index, 0 <= page < ASS_Atlas.n_pages
+    int y;                      // First modified row, 0 <= y < ASS_Atlas.height
+    int height;                 // Number of modified rows, height > 0
+} ASS_AtlasDirtyBand;
+
+/**
+ * \brief Query the modified row bands of the most recent packed frame.
+ *
+ * Returns the number of dirty bands produced by the previous successful
+ * ass_frame_pack_atlas() call on priv (0 if priv is NULL, has no valid
+ * atlas, or reported pixels_changed == 0). At most cap bands are written to
+ * out when out is non-NULL and cap > 0; pass out == NULL and cap == 0 to
+ * query the required count.
+ *
+ * \param priv renderer handle
+ * \param out destination array, or NULL to query the count only
+ * \param cap maximum number of entries to write to out
+ * \return total number of dirty bands for the current packed frame
+ */
+int ass_frame_atlas_dirty_bands(ASS_Renderer *priv,
+                                ASS_AtlasDirtyBand *out, int cap);
+
+/*
  * The following functions operate on track objects and do not need
  * an ass_renderer
  */
