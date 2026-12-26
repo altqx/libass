@@ -97,6 +97,14 @@ typedef enum {
 
 static GraphemeCategory get_grapheme_category(unsigned codepoint)
 {
+    // Fast-path for ASCII & Latin-1/Latin Extended (< 0x300):
+    // Printable 0x20..0x7E and 0xA0..0x2FF are always GC_OTHER; 0x7F..0x9F are GC_CONTROL.
+    if (codepoint >= 0x20 && codepoint < 0x300) {
+        if (codepoint < 0x7F || codepoint >= 0xA0)
+            return GC_OTHER;
+        return GC_CONTROL;
+    }
+
     if (codepoint == 0x000D) return GC_CR;
     if (codepoint == 0x000A) return GC_LF;
 
@@ -209,6 +217,10 @@ static GraphemeCategory get_grapheme_category(unsigned codepoint)
  */
 static bool is_grapheme_boundary(unsigned prev, unsigned curr)
 {
+    // Fast-path: two printable ASCII characters always form a grapheme boundary.
+    if (prev >= 0x20 && prev < 0x7F && curr >= 0x20 && curr < 0x7F)
+        return true;
+
     GraphemeCategory prev_cat = get_grapheme_category(prev);
     GraphemeCategory curr_cat = get_grapheme_category(curr);
 
@@ -366,9 +378,9 @@ void ass_apply_fade(uint32_t *clr, int fade)
  * \brief Calculate alpha value by piecewise linear function
  * Used for \fad, \fade implementation.
  */
-static int
-interpolate_alpha(long long now, int32_t t1, int32_t t2, int32_t t3,
-                  int32_t t4, int a1, int a2, int a3)
+int
+ass_interpolate_alpha(long long now, int32_t t1, int32_t t2, int32_t t3,
+                      int32_t t4, int a1, int a2, int a3)
 {
     int a;
     double cf;
@@ -424,12 +436,9 @@ static uint32_t parse_color_tag(char *str)
  */
 static ASS_Style *lookup_style_strict(ASS_Track *track, char *name, size_t len)
 {
-    int i;
-    for (i = track->n_styles - 1; i >= 0; --i) {
-        if (strncmp(track->styles[i].Name, name, len) == 0 &&
-            track->styles[i].Name[len] == '\0')
-            return track->styles + i;
-    }
+    int i = ass_lookup_style_exact(track, name, len);
+    if (i >= 0)
+        return track->styles + i;
     ass_msg(track->library, MSGL_WARN,
             "[%p]: Warning: no style named '%.*s' found",
             track, (int) len, name);
@@ -1150,6 +1159,7 @@ static void exec_tags(RenderContext *state, char *base, const TagToken *tok,
             break;
         }
         case TAG_MOVE: {
+            state->event_cache_kind = EVENT_CACHE_NONE;
             double x1 = tok->v.move.x1, y1 = tok->v.move.y1;
             double x2 = tok->v.move.x2, y2 = tok->v.move.y2;
             int32_t t1 = tok->v.move.t1, t2 = tok->v.move.t2;
@@ -1268,10 +1278,22 @@ static void exec_tags(RenderContext *state, char *base, const TagToken *tok,
             }
             if ((state->parsed_tags & PARSED_FADE) == 0) {
                 state->fade =
-                    interpolate_alpha(render_priv->time -
+                    ass_interpolate_alpha(render_priv->time -
                             state->event->Start, t1, t2,
                             t3, t4, a1, a2, a3);
                 state->parsed_tags |= PARSED_FADE;
+                if (state->text_info.length > 0) {
+                    state->event_cache_kind = EVENT_CACHE_NONE;
+                } else if (state->event_cache_kind == EVENT_CACHE_STATIC) {
+                    state->event_cache_kind = EVENT_CACHE_FAD_ONLY;
+                    state->fade_a1 = a1;
+                    state->fade_a2 = a2;
+                    state->fade_a3 = a3;
+                    state->fade_t1 = t1;
+                    state->fade_t2 = t2;
+                    state->fade_t3 = t3;
+                    state->fade_t4 = t4;
+                }
             }
             break;
         }
@@ -1284,6 +1306,7 @@ static void exec_tags(RenderContext *state, char *base, const TagToken *tok,
             }
             break;
         case TAG_T: {
+            state->event_cache_kind = EVENT_CACHE_NONE;
             int32_t t1 = tok->v.t.t1, t2 = tok->v.t.t2, t, delta_t;
             double k;
             state->detect_collisions = 0;
@@ -1333,6 +1356,7 @@ static void exec_tags(RenderContext *state, char *base, const TagToken *tok,
                              _a(style_color(state->style, tok->index)), 1);
             break;
         case TAG_R:
+            state->event_cache_kind = EVENT_CACHE_NONE;
             if (tok->has_arg) {
                 int len = tok->v.str.len;
                 ass_reset_render_context(state,
@@ -1370,6 +1394,7 @@ static void exec_tags(RenderContext *state, char *base, const TagToken *tok,
             break;
         }
         case TAG_KT: {
+            state->event_cache_kind = EVENT_CACHE_NONE;
             // v4++
             double val = 0;
             if (tok->has_arg)
@@ -1382,6 +1407,7 @@ static void exec_tags(RenderContext *state, char *base, const TagToken *tok,
         case TAG_KF:
         case TAG_KO:
         case TAG_K: {
+            state->event_cache_kind = EVENT_CACHE_NONE;
             double val = 100;
             if (tok->has_arg)
                 val = tok->v.d[0];

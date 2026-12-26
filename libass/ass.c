@@ -77,6 +77,7 @@ void ass_free_track(ASS_Track *track)
         free(track->parser_priv->fontdata);
         free(track->parser_priv->event_block_start);
         free(track->parser_priv->event_block_end);
+        free(track->parser_priv->style_hash);
         free(track->parser_priv);
         track->parser_priv = NULL;
     }
@@ -117,6 +118,7 @@ int ass_alloc_style(ASS_Track *track)
 
     sid = track->n_styles++;
     memset(track->styles + sid, 0, sizeof(ASS_Style));
+    ass_style_hash_invalidate(track);
     return sid;
 }
 
@@ -163,6 +165,7 @@ void ass_free_style(ASS_Track *track, int sid)
 
     free(style->Name);
     free(style->FontName);
+    ass_style_hash_invalidate(track);
 }
 
 static int resize_read_order_bitmap(ASS_Track *track, int max_id)
@@ -774,6 +777,7 @@ static int process_style(ASS_Track *track, char *str)
         goto fail;
     if (strcmp(target->Name, "Default") == 0)
         track->default_style = sid;
+    ass_style_hash_invalidate(track);
     return 0;
 
 fail:
@@ -918,6 +922,7 @@ int ass_track_set_style(ASS_Track *track, int sid, const char *line, size_t len)
     track->n_styles = old_n_styles;
     // unchanged: the last style named "Default" keeps its name and index
     track->default_style = old_default_style;
+    ass_style_hash_invalidate(track);
 
     if (!ret) {
         process_force_style(track, sid);
@@ -1623,9 +1628,10 @@ void ass_configure_prune(ASS_Track *track, long long delay)
 
 void ass_prune_events(ASS_Track *track, long long deadline)
 {
-    if (deadline < track->parser_priv->prune_next_ts)
+    if (deadline <= track->parser_priv->prune_next_ts)
         return;
 
+    track->parser_priv->prune_deferred = 0;
     const bool check_readorder = track->parser_priv->check_readorder;
     const int old_n_events = track->n_events;
 

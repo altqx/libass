@@ -1342,6 +1342,107 @@ static void test_frame_dispatch(void)
     ass_free_track(b);
 }
 
+static void test_core_perf_invariants(void)
+{
+    // 1. Event render cache: STATIC, FAD_ONLY (including fade==0 crossing),
+    //    colliding \an2, in-place event/style mutations, resize, and track/renderer
+    //    destruction order.
+    const char *script =
+        "[Script Info]\nPlayResX: 320\nPlayResY: 240\nScaledBorderAndShadow: yes\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+        "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+        "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+        "MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Noto Sans,24,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
+        "0,0,0,0,100,100,0,0,1,2,1,2,10,10,10,1\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\\an7\\pos(10,10)}Static line\n"
+        "Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\\an7\\pos(10,50)\\fad(1000,1000)}Fade crosses zero\n"
+        "Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\\an2\\fad(1000,1000)}Colliding A\n"
+        "Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\\an2\\fad(1000,1000)}Colliding B\n"
+        "Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\\an7\\pos(10,100)}Mutable text\n";
+
+    ASS_Track *ta = ass_read_memory(library, (char *) script, strlen(script), NULL);
+    ASS_Track *tb = ass_read_memory(library, (char *) script, strlen(script), NULL);
+    ASS_Renderer *ra = new_renderer(library);
+    ASS_Renderer *rb = new_renderer(library);
+    CHECK(ta && tb && ra && rb, "perf invariants setup");
+    // Disable event cache on rb via tiny cache limit (< 1 MiB) so rb serves as
+    // uncached ground truth.
+    ass_set_cache_limits(rb, 100, 1);
+
+    const long long times[] = { 0, 500, 1000, 1500, 2500, 3500, 1500 };
+    for (size_t i = 0; i < sizeof(times) / sizeof(times[0]); i++) {
+        ASS_Image *ia = ass_render_frame(ra, ta, times[i], NULL);
+        ASS_Image *ib = ass_render_frame(rb, tb, times[i], NULL);
+        CHECK(same_images(ia, ib), "event cache parity at t=%lld", times[i]);
+    }
+
+    // In-place event Text mutation
+    free(ta->events[4].Text);
+    free(tb->events[4].Text);
+    ta->events[4].Text = strdup("{\\an7\\pos(10,100)}Mutated text!");
+    tb->events[4].Text = strdup("{\\an7\\pos(10,100)}Mutated text!");
+    CHECK(same_images(ass_render_frame(ra, ta, 1500, NULL),
+                      ass_render_frame(rb, tb, 1500, NULL)),
+          "event cache in-place Text edit");
+
+    // In-place style mutation
+    ta->styles[ta->events[0].Style].PrimaryColour = 0x00FF0000;
+    tb->styles[tb->events[0].Style].PrimaryColour = 0x00FF0000;
+    CHECK(same_images(ass_render_frame(ra, ta, 1500, NULL),
+                      ass_render_frame(rb, tb, 1500, NULL)),
+          "event cache in-place Style edit");
+
+    // Canvas resize
+    ass_set_frame_size(ra, 160, 120);
+    ass_set_frame_size(rb, 160, 120);
+    CHECK(same_images(ass_render_frame(ra, ta, 1500, NULL),
+                      ass_render_frame(rb, tb, 1500, NULL)),
+          "event cache resize");
+
+    // Free track BEFORE renderer (ra) and renderer BEFORE track (rb)
+    ass_free_track(ta);
+    ass_renderer_done(ra);
+    ass_renderer_done(rb);
+    ass_free_track(tb);
+
+    // 2. Style lookup hash (>16 styles, duplicate name -> last-style-wins)
+    size_t cap = 65536;
+    char *sbuf = malloc(cap);
+    size_t pos = (size_t) snprintf(sbuf, cap,
+        "[Script Info]\nPlayResX: 320\nPlayResY: 240\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+        "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+        "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+        "MarginL, MarginR, MarginV, Encoding\n");
+    for (int i = 0; i < 40; i++) {
+        pos += (size_t) snprintf(sbuf + pos, cap - pos,
+            "Style: S%d,Noto Sans,20,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
+            "0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n", i);
+    }
+    // Duplicate S5 with a distinct color: last-style-wins must pick this one!
+    pos += (size_t) snprintf(sbuf + pos, cap - pos,
+        "Style: S5,Noto Sans,20,&H0000FF00,&H000000FF,&H00000000,&H80000000,"
+        "0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:00.00,0:00:02.00,S5,,0,0,0,,{\\rS5}DupStyle\n");
+    ASS_Track *ts = ass_read_memory(library, sbuf, pos, NULL);
+    CHECK(ts != NULL && ts->n_events == 1, "style hash parse");
+    if (ts && ts->n_events == 1) {
+        int sid = ts->events[0].Style;
+        CHECK(sid == ts->n_styles - 1 && ts->styles[sid].PrimaryColour == 0x00FF0000,
+              "style hash last-style-wins (sid=%d, n=%d, clr=0x%08x)",
+              sid, ts->n_styles, ts->styles[sid].PrimaryColour);
+    }
+    ass_free_track(ts);
+    free(sbuf);
+}
+
 int main(int argc, char *argv[])
 {
     if (argc > 1)
@@ -1367,6 +1468,7 @@ int main(int argc, char *argv[])
     test_render_events();
     test_frame_dispatch();
     test_add_font_ref();
+    test_core_perf_invariants();
 
     ass_renderer_done(renderer);
     ass_library_done(library);

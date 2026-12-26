@@ -248,25 +248,31 @@ void ass_charmap_magic(ASS_Library *library, FT_Face face)
     }
 }
 
-static bool convert_unicode_to_legacy_symbol(FT_Face face, uint32_t symbol, uint32_t *legacy_symbol)
+static uint8_t detect_arabic_charset(FT_Face face)
 {
     TT_OS2 *os2 = FT_Get_Sfnt_Table(face, FT_SFNT_OS2);
-
     if (os2) {
         // See: https://learn.microsoft.com/en-us/typography/legacy/legacy_arabic_fonts
-        int ARABIC_CHARSET_SIMPLIFIED  = 178;
-        int ARABIC_CHARSET_TRADITIONAL = 179;
         uint8_t charset = (os2->fsSelection >> 8) & 0xFF;
-        if (charset == ARABIC_CHARSET_SIMPLIFIED) {
-            *legacy_symbol = ass_font_charmap_arabic_simplified(symbol);
-            return true;
-        }
-        if (charset == ARABIC_CHARSET_TRADITIONAL) {
-            *legacy_symbol = ass_font_charmap_arabic_traditional(symbol);
-            return true;
-        }
+        if (charset == 178) // ARABIC_CHARSET_SIMPLIFIED
+            return 1;
+        if (charset == 179) // ARABIC_CHARSET_TRADITIONAL
+            return 2;
     }
+    return 0;
+}
 
+static bool convert_unicode_to_legacy_symbol(FT_Face face, uint32_t symbol, uint32_t *legacy_symbol)
+{
+    uint8_t arabic = detect_arabic_charset(face);
+    if (arabic == 1) {
+        *legacy_symbol = ass_font_charmap_arabic_simplified(symbol);
+        return true;
+    }
+    if (arabic == 2) {
+        *legacy_symbol = ass_font_charmap_arabic_traditional(symbol);
+        return true;
+    }
     return false;
 }
 
@@ -324,6 +330,36 @@ static uint32_t convert_unicode_to_ms_symbol(FT_Face face, uint32_t symbol)
  * Adjust char index if the charmap is weird
  * (currently all non-Unicode Microsoft cmap)
  */
+
+uint32_t ass_font_index_magic_cached(FT_Face face, uint8_t arabic_charset,
+                                     uint32_t symbol)
+{
+    if (!face->charmap)
+        return symbol;
+
+    if (face->charmap->platform_id == TT_PLATFORM_MICROSOFT) {
+        switch (face->charmap->encoding_id) {
+        case TT_MS_ID_UNICODE_CS:
+            if (arabic_charset == 0)
+                return symbol;
+            if (arabic_charset == 1)
+                return ass_font_charmap_arabic_simplified(symbol);
+            return ass_font_charmap_arabic_traditional(symbol);
+        case TT_MS_ID_SYMBOL_CS:
+            return convert_unicode_to_ms_symbol(face, symbol);
+        case TT_MS_ID_SJIS:
+        case TT_MS_ID_GB2312:
+        case TT_MS_ID_BIG_5:
+        case TT_MS_ID_WANSUNG:
+        case TT_MS_ID_JOHAB:
+            return convert_unicode_to_mb(face->charmap->encoding, symbol);
+        default:
+            return symbol;
+        }
+    }
+
+    return symbol;
+}
 
 uint32_t ass_font_index_magic(FT_Face face, uint32_t symbol)
 {
@@ -562,6 +598,7 @@ static int add_face(ASS_FontSelector *fontsel, ASS_Font *font, uint32_t ch)
 
     font->faces[font->n_faces] = face;
     font->faces_uid[font->n_faces] = uid;
+    font->faces_arabic_charset[font->n_faces] = detect_arabic_charset(face);
     if (!ass_create_hb_font(font, font->n_faces)) {
         FT_Done_Face(face);
         goto fail;
@@ -595,6 +632,8 @@ size_t ass_font_construct(void *key, void *value, void *priv)
     font->library = render_priv->library;
     font->ftlibrary = render_priv->ftlibrary;
     font->n_faces = 0;
+    font->missing_cache_epoch = ass_fontselect_epoch(render_priv->fontselect);
+    memset(font->missing_cache, 0, sizeof(font->missing_cache));
     font->desc.family = desc->family;
     font->desc.bold = desc->bold;
     font->desc.italic = desc->italic;
@@ -749,7 +788,7 @@ int ass_font_get_index(ASS_FontSelector *fontsel, ASS_Font *font,
 
     for (i = 0; i < font->n_faces && index == 0; ++i) {
         face = font->faces[i];
-        index = ass_font_index_magic(face, symbol);
+        index = ass_font_index_magic_cached(face, font->faces_arabic_charset[i], symbol);
         if (index)
             index = FT_Get_Char_Index(face, index);
         if (index)
@@ -757,6 +796,22 @@ int ass_font_get_index(ASS_FontSelector *fontsel, ASS_Font *font,
     }
 
     if (index == 0) {
+        uint32_t epoch = ass_fontselect_epoch(fontsel);
+        if (font->missing_cache_epoch != epoch) {
+            memset(font->missing_cache, 0, sizeof(font->missing_cache));
+            font->missing_cache_epoch = epoch;
+        }
+        unsigned slot = ((uint32_t) (symbol * 0x9E3779B1u)) >> 24;
+        if (font->missing_cache[slot] == symbol) {
+            if (font->library->font_diagnostics.glyph_missing)
+                font->library->font_diagnostics.glyph_missing(
+                    font->library->font_diagnostics_data, symbol,
+                    font->desc.family.str, font->desc.bold, font->desc.italic);
+            *face_index = 0;
+            *glyph_index = 0;
+            return 0;
+        }
+
         int face_idx;
         ass_msg(font->library, MSGL_INFO,
                 "Glyph 0x%X not found, selecting one more "
@@ -765,7 +820,8 @@ int ass_font_get_index(ASS_FontSelector *fontsel, ASS_Font *font,
         face_idx = *face_index = add_face(fontsel, font, symbol);
         if (face_idx >= 0) {
             face = font->faces[face_idx];
-            index = ass_font_index_magic(face, symbol);
+            uint8_t arabic = font->faces_arabic_charset[face_idx];
+            index = ass_font_index_magic_cached(face, arabic, symbol);
             if (index)
                 index = FT_Get_Char_Index(face, index);
             if (index == 0 && face->num_charmaps > 0) {
@@ -774,7 +830,7 @@ int ass_font_get_index(ASS_FontSelector *fontsel, ASS_Font *font,
                     "Glyph 0x%X not found, broken font? Trying all charmaps", symbol);
                 for (i = 0; i < face->num_charmaps; i++) {
                     FT_Set_Charmap(face, face->charmaps[i]);
-                    index = ass_font_index_magic(face, symbol);
+                    index = ass_font_index_magic_cached(face, arabic, symbol);
                     if (index)
                         index = FT_Get_Char_Index(face, index);
                     if (index) break;
@@ -788,10 +844,13 @@ int ass_font_get_index(ASS_FontSelector *fontsel, ASS_Font *font,
             }
         }
         // No face has it: either the added face lacks it or none was found.
-        if (index == 0 && font->library->font_diagnostics.glyph_missing)
-            font->library->font_diagnostics.glyph_missing(
-                font->library->font_diagnostics_data, symbol,
-                font->desc.family.str, font->desc.bold, font->desc.italic);
+        if (index == 0) {
+            font->missing_cache[slot] = symbol;
+            if (font->library->font_diagnostics.glyph_missing)
+                font->library->font_diagnostics.glyph_missing(
+                    font->library->font_diagnostics_data, symbol,
+                    font->desc.family.str, font->desc.bold, font->desc.italic);
+        }
     }
 
     // FIXME: make sure we have a valid face_index. this is a HACK.

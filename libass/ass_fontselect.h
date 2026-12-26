@@ -299,5 +299,6 @@ void ass_font_provider_free(ASS_FontProvider *provider);
  * \brief Update embedded and memory fonts
  */
 size_t ass_update_embedded_fonts(ASS_FontSelector *selector, size_t num_loaded);
+uint32_t ass_fontselect_epoch(const ASS_FontSelector *selector);
 
 #endif                          /* LIBASS_FONTSELECT_H */

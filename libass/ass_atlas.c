@@ -292,7 +292,8 @@ static void emit_shelf(AtlasState *st, const AtlasShelf *shelf,
         int x0 = 0;
         for (int i = 0; i < shelf->count; i++) {
             const AtlasCell *cell = &st->cells[list[i]];
-            memset(dst + x0, 0, cell->x - x0);
+            if (cell->x > x0)
+                memset(dst + x0, 0, cell->x - x0);
             if (r < cell->h)
                 memcpy(dst + cell->x, cell->src + (ptrdiff_t) r * cell->stride,
                        cell->w);
@@ -300,7 +301,8 @@ static void emit_shelf(AtlasState *st, const AtlasShelf *shelf,
                 memset(dst + cell->x, 0, cell->w);
             x0 = cell->x + cell->w;
         }
-        memset(dst + x0, 0, width - x0);
+        if (width > x0)
+            memset(dst + x0, 0, width - x0);
     }
 }
 
@@ -312,16 +314,19 @@ static void emit_pages(AtlasState *st, int n_pages, int width, int height)
     for (int s = 0; s < st->n_shelves; s++) {
         const AtlasShelf *shelf = &st->shelves[s];
         while (shelf->page != cur) {
-            memset(page + (size_t) row * width, 0, (size_t) (height - row) * width);
+            if (height > row)
+                memset(page + (size_t) row * width, 0, (size_t) (height - row) * width);
             page += page_size;
             cur++;
             row = 0;
         }
-        memset(page + (size_t) row * width, 0, (size_t) (shelf->y - row) * width);
+        if (shelf->y > row)
+            memset(page + (size_t) row * width, 0, (size_t) (shelf->y - row) * width);
         emit_shelf(st, shelf, page, width);
         row = shelf->y + shelf->h;
     }
-    memset(page + (size_t) row * width, 0, (size_t) (height - row) * width);
+    if (height > row)
+        memset(page + (size_t) row * width, 0, (size_t) (height - row) * width);
 }
 
 static const ASS_Atlas *pack_empty(AtlasState *st)
@@ -510,6 +515,16 @@ const ASS_Atlas *ass_frame_pack_atlas(ASS_Renderer *priv, ASS_Image *images,
             max_size <= 2 * padding || max_pages < 1)
         goto fail;
     max_size = FFMIN(max_size, ATLAS_MAX_SIZE);
+
+    // Fast-path: identical already-packed renderer frame pointer with matching
+    // pack parameters is immutable and already validated.
+    if (images && images == st->frame && st->valid &&
+            st->max_size == max_size && st->padding == padding &&
+            st->result.n_pages <= max_pages) {
+        st->result.pixels_changed = 0;
+        st->result.instances_changed = 0;
+        return &st->result;
+    }
 
     // Only a frame of this renderer can be compared by bitmap address:
     // the previously packed frame is still referenced, see above.

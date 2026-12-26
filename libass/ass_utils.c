@@ -27,6 +27,7 @@
 
 #include "ass_library.h"
 #include "ass.h"
+#include "ass_priv.h"
 #include "ass_utils.h"
 #include "ass_string.h"
 
@@ -261,6 +262,99 @@ void ass_utf16be_to_utf8(char *dst, size_t dst_size, uint8_t *src, size_t src_si
     *dst = '\0';
 }
 
+static inline uint32_t style_name_hash(const char *name, size_t len)
+{
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (unsigned char) name[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+void ass_style_hash_invalidate(ASS_Track *track)
+{
+    if (track && track->parser_priv)
+        track->parser_priv->style_hash_built_n = -1;
+}
+
+static bool style_hash_ensure(ASS_Track *track)
+{
+    ASS_ParserPriv *pp = track->parser_priv;
+    int n = track->n_styles;
+    if (!pp || n <= 16)
+        return false;
+    if (pp->style_hash && pp->style_hash_built_n == n)
+        return true;
+
+    size_t cap = 32;
+    size_t need = (size_t) n * 2;
+    while (cap < need && cap <= SIZE_MAX / 2)
+        cap <<= 1;
+    if (cap < need)
+        return false;
+
+    if (cap > pp->style_hash_cap) {
+        int *table = ass_realloc_array(pp->style_hash, cap, sizeof(*table));
+        if (!table)
+            return false;
+        pp->style_hash = table;
+        pp->style_hash_cap = cap;
+    } else {
+        cap = pp->style_hash_cap;
+    }
+
+    int *table = pp->style_hash;
+    for (size_t i = 0; i < cap; i++)
+        table[i] = -1;
+
+    size_t mask = cap - 1;
+    // Insert from last to first so duplicate names keep last-style-wins order.
+    for (int i = n - 1; i >= 0; --i) {
+        const char *sname = track->styles[i].Name;
+        if (!sname)
+            continue;
+        size_t slen = strlen(sname);
+        size_t pos = style_name_hash(sname, slen) & mask;
+        while (table[pos] >= 0) {
+            const char *existing = track->styles[table[pos]].Name;
+            if (existing && strlen(existing) == slen &&
+                memcmp(existing, sname, slen) == 0)
+                goto next_style;
+            pos = (pos + 1) & mask;
+        }
+        table[pos] = i;
+    next_style:;
+    }
+
+    pp->style_hash_built_n = n;
+    return true;
+}
+
+int ass_lookup_style_exact(ASS_Track *track, const char *name, size_t len)
+{
+    if (style_hash_ensure(track)) {
+        ASS_ParserPriv *pp = track->parser_priv;
+        size_t mask = pp->style_hash_cap - 1;
+        size_t pos = style_name_hash(name, len) & mask;
+        while (pp->style_hash[pos] >= 0) {
+            int sid = pp->style_hash[pos];
+            const char *sname = track->styles[sid].Name;
+            if (sname && strncmp(sname, name, len) == 0 && sname[len] == '\0')
+                return sid;
+            pos = (pos + 1) & mask;
+        }
+        return -1;
+    }
+
+    for (int i = track->n_styles - 1; i >= 0; --i) {
+        const char *sname = track->styles[i].Name;
+        if (sname && strncmp(sname, name, len) == 0 && sname[len] == '\0')
+            return i;
+    }
+    return -1;
+}
+
 /**
  * \brief find style by name the common way (\r matches differently)
  * \param track track
@@ -280,10 +374,9 @@ int ass_lookup_style(ASS_Track *track, char *name)
     // (only in contexts where this function is called)
     if (ass_strcasecmp(name, "Default") == 0)
         name = "Default";
-    for (i = track->n_styles - 1; i >= 0; --i) {
-        if (strcmp(track->styles[i].Name, name) == 0)
-            return i;
-    }
+    i = ass_lookup_style_exact(track, name, strlen(name));
+    if (i >= 0)
+        return i;
     i = track->default_style;
     ass_msg(track->library, MSGL_WARN,
             "[%p]: Warning: no style named '%s' found, using '%s'",

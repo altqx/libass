@@ -51,6 +51,11 @@
 #define PARSED_FADE (1<<0)
 #define PARSED_A    (1<<1)
 
+#define EVENT_CACHE_NONE     0
+#define EVENT_CACHE_STATIC   1
+#define EVENT_CACHE_FAD_ONLY 2
+#define EVENT_RENDER_CACHE_SIZE 2048
+
 typedef struct {
     ASS_Image result;
     CompositeHashValue *source;
@@ -58,6 +63,7 @@ typedef struct {
     size_t ref_count;
     uint64_t composite_id, mask_id;
     uintptr_t source_pixels, mask_pixels;
+    uint32_t base_color;
 } ASS_ImagePriv;
 
 typedef struct {
@@ -103,6 +109,7 @@ typedef enum {
 typedef struct {
     FilterDesc filter;
     uint32_t c[4];              // colors (with fade applied)
+    uint32_t base_c[4];         // colors before fade
     Effect effect_type;
 
     // during render_and_combine_glyphs: distance in subpixels from the karaoke origin.
@@ -301,6 +308,10 @@ struct render_context {
     double border_scale_y;
     double blur_scale_x;
     double blur_scale_y;
+
+    uint8_t event_cache_kind;
+    int32_t fade_a1, fade_a2, fade_a3;
+    int32_t fade_t1, fade_t2, fade_t3, fade_t4;
 };
 
 typedef struct render_context RenderContext;
@@ -366,7 +377,18 @@ struct ass_renderer {
     ASS_Style user_override_style;
 
     AtlasState *atlas;          // ass_frame_pack_atlas() state, lazily allocated
+
+    struct event_render_cache_entry *event_cache;
+    unsigned event_cache_evict;
+    uint64_t event_cache_state_hash;
+    uint64_t frame_state_hash;
+    uint64_t frame_seq;
+    uint64_t *style_fp;
+    uint64_t *style_fp_frame;
+    int style_fp_cap;
 };
+
+void ass_event_cache_clear(ASS_Renderer *priv);
 
 typedef struct render_priv {
     int top, height, left, width;

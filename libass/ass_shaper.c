@@ -312,9 +312,11 @@ get_glyph_nominal(hb_font_t *font, void *font_data, hb_codepoint_t unicode,
                   hb_codepoint_t *glyph, void *user_data)
 {
     struct ass_shaper_metrics_data *metrics_priv = font_data;
-    FT_Face face = metrics_priv->hash_key.font->faces[metrics_priv->hash_key.face_index];
+    ASS_Font *ass_font = metrics_priv->hash_key.font;
+    int face_index = metrics_priv->hash_key.face_index;
+    FT_Face face = ass_font->faces[face_index];
 
-    *glyph = ass_font_index_magic(face, unicode);
+    *glyph = ass_font_index_magic_cached(face, ass_font->faces_arabic_charset[face_index], unicode);
     if (*glyph)
         *glyph = FT_Get_Char_Index(face, *glyph);
     if (!*glyph)
@@ -330,9 +332,11 @@ get_glyph_variation(hb_font_t *font, void *font_data, hb_codepoint_t unicode,
                     hb_codepoint_t variation, hb_codepoint_t *glyph, void *user_data)
 {
     struct ass_shaper_metrics_data *metrics_priv = font_data;
-    FT_Face face = metrics_priv->hash_key.font->faces[metrics_priv->hash_key.face_index];
+    ASS_Font *ass_font = metrics_priv->hash_key.font;
+    int face_index = metrics_priv->hash_key.face_index;
+    FT_Face face = ass_font->faces[face_index];
 
-    *glyph = ass_font_index_magic(face, unicode);
+    *glyph = ass_font_index_magic_cached(face, ass_font->faces_arabic_charset[face_index], unicode);
     if (*glyph)
         *glyph = FT_Face_GetCharVariantIndex(face, *glyph, variation);
     if (!*glyph)
@@ -829,7 +833,9 @@ static void shape_fribidi(ASS_Shaper *shaper, GlyphInfo *glyphs, size_t len)
             continue;
         FT_Face face = info->font->faces[info->face_index];
         info->symbol = shaper->event_text[i];
-        info->glyph_index = ass_font_index_magic(face, shaper->event_text[i]);
+        info->glyph_index = ass_font_index_magic_cached(
+            face, info->font->faces_arabic_charset[info->face_index],
+            shaper->event_text[i]);
         if (info->glyph_index)
             info->glyph_index = FT_Get_Char_Index(face, info->glyph_index);
     }

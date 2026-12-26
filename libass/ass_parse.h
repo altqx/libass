@@ -35,6 +35,8 @@ unsigned ass_get_next_char(RenderContext *state, char **str);
 char *ass_parse_tags(RenderContext *state, char *p, char *end);
 int ass_event_has_hard_overrides(char *str);
 void ass_apply_fade(uint32_t *clr, int fade);
+int ass_interpolate_alpha(long long now, int32_t t1, int32_t t2, int32_t t3,
+                          int32_t t4, int a1, int a2, int a3);
 
 
 #endif /* LIBASS_PARSE_H */

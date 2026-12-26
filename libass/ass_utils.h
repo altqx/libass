@@ -171,6 +171,8 @@ void ass_utf16be_to_utf8(char *dst, size_t dst_size, uint8_t *src, size_t src_si
 #endif
 void ass_msg(ASS_Library *priv, int lvl, const char *fmt, ...);
 int ass_lookup_style(ASS_Track *track, char *name);
+int ass_lookup_style_exact(ASS_Track *track, const char *name, size_t len);
+void ass_style_hash_invalidate(ASS_Track *track);
 
 /* defined in ass_strtod.c */
 double ass_strtod(const char *string, char **endPtr);
