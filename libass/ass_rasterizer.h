@@ -80,5 +80,16 @@ bool ass_rasterizer_fill(const BitmapEngine *engine, RasterizerData *rst,
                          uint8_t *buf, int x0, int y0,
                          int width, int height, ptrdiff_t stride);
 
+enum {
+    RAST_WINDOW_ERROR  = -1,
+    RAST_WINDOW_EMPTY  =  0,
+    RAST_WINDOW_SOLID  =  1,
+    RAST_WINDOW_BITMAP =  2,
+};
+
+// Rasterize into a tight sub-window [x0, y0, w, h], short-circuiting if empty or solid.
+int ass_rasterizer_fill_window(const BitmapEngine *engine, RasterizerData *rst,
+                               Bitmap *bm, int x0, int y0, int w, int h);
+
 
 #endif /* LIBASS_RASTERIZER_H */

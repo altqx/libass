@@ -57,12 +57,21 @@
 #define EVENT_RENDER_CACHE_SIZE 2048
 
 typedef struct {
+    size_t ref_count;
+    uint8_t *data;
+    size_t bytes;
+} SharedBitmapBuf;
+
+typedef struct {
     ASS_Image result;
     CompositeHashValue *source;
     unsigned char *buffer;
+    SharedBitmapBuf *shared_buf;
     size_t ref_count;
     uint64_t composite_id, mask_id;
     uintptr_t source_pixels, mask_pixels;
+    int clip_atop, clip_aleft, clip_w, clip_h;
+    uint8_t clip_mode;
     uint32_t base_color;
 } ASS_ImagePriv;
 
@@ -346,6 +355,7 @@ struct ass_renderer {
 
     ASS_Image *images_root;     // rendering result is stored here
     ASS_Image *prev_images_root;
+    ASS_Image *prev_clip_cursor;
 
     EventImages *eimg;          // temporary buffer for sorting rendered events
     int eimg_size;              // allocated buffer size
@@ -379,6 +389,7 @@ struct ass_renderer {
     AtlasState *atlas;          // ass_frame_pack_atlas() state, lazily allocated
 
     struct event_render_cache_entry *event_cache;
+    size_t event_cache_shared_bytes;
     unsigned event_cache_evict;
     uint64_t event_cache_state_hash;
     uint64_t frame_state_hash;

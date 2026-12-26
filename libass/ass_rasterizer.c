@@ -759,3 +759,111 @@ bool ass_rasterizer_fill(const BitmapEngine *engine, RasterizerData *rst,
                                  buf, width, height, stride,
                                  0, n_lines, winding);
 }
+
+int ass_rasterizer_fill_window(const BitmapEngine *engine, RasterizerData *rst,
+                               Bitmap *bm, int x0, int y0, int w, int h)
+{
+    if (w <= 0 || h <= 0)
+        return RAST_WINDOW_EMPTY;
+    if (rst->bbox.x_min > rst->bbox.x_max || rst->bbox.y_min > rst->bbox.y_max)
+        return RAST_WINDOW_EMPTY;
+
+    // Anchor window origin to the exact same tile grid as ass_outline_to_bitmap
+    // so every tile has identical fixed-point rescaling (0-diff bit-exact).
+    int tile_mask = (1 << engine->tile_order) - 1;
+    int w_mask = FFMAX(1 << engine->tile_order, 1 << engine->align_order) - 1;
+    int32_t ax = (rst->bbox.x_min - 1) >> 6;
+    int32_t ay = (rst->bbox.y_min - 1) >> 6;
+    int rem_x = (int) ((unsigned) (x0 - ax) & (unsigned) tile_mask);
+    int rem_y = (int) ((unsigned) (y0 - ay) & (unsigned) tile_mask);
+    int sx0 = x0 - rem_x;
+    int sy0 = y0 - rem_y;
+    int sw = w + rem_x;
+    int sh = h + rem_y;
+
+    int32_t max_coord = INT32_MAX >> 6;
+    if (sw > max_coord - w_mask || sh > max_coord - tile_mask ||
+        sx0 < -max_coord || sx0 > max_coord ||
+        sy0 < -max_coord || sy0 > max_coord)
+        return RAST_WINDOW_ERROR;
+
+    int tile_w = (sw + w_mask) & ~w_mask;
+    int tile_h = (sh + tile_mask) & ~tile_mask;
+
+    int32_t x0_d6 = sx0 * (1 << 6);
+    int32_t y0_d6 = sy0 * (1 << 6);
+    struct segment *line = rst->linebuf[0];
+    struct segment *end = line + rst->size[0];
+    for (; line != end; line++) {
+        line->x_min -= x0_d6;
+        line->x_max -= x0_d6;
+        line->y_min -= y0_d6;
+        line->y_max -= y0_d6;
+        line->c -= line->a * (int64_t) x0_d6 + line->b * (int64_t) y0_d6;
+    }
+    rst->bbox.x_min -= x0_d6;
+    rst->bbox.x_max -= x0_d6;
+    rst->bbox.y_min -= y0_d6;
+    rst->bbox.y_max -= y0_d6;
+
+    if (!check_capacity(rst, 1, rst->size[0]))
+        return RAST_WINDOW_ERROR;
+
+    size_t n_unused[2];
+    size_t n_lines[2] = { rst->n_first, rst->size[0] - rst->n_first };
+    int winding[2] = { 0, 0 };
+
+    int32_t size_x = (int32_t) tile_w << 6;
+    int32_t size_y = (int32_t) tile_h << 6;
+    if (rst->bbox.x_max >= size_x) {
+        polyline_split_horz(rst->linebuf[0], n_lines,
+                            rst->linebuf[0], n_lines,
+                            rst->linebuf[1], n_unused,
+                            winding, size_x);
+        winding[0] = winding[1] = 0;
+    }
+    if (rst->bbox.y_max >= size_y) {
+        polyline_split_vert(rst->linebuf[0], n_lines,
+                            rst->linebuf[0], n_lines,
+                            rst->linebuf[1], n_unused,
+                            winding, size_y);
+        winding[0] = winding[1] = 0;
+    }
+    if (rst->bbox.x_min <= 0) {
+        polyline_split_horz(rst->linebuf[0], n_lines,
+                            rst->linebuf[1], n_unused,
+                            rst->linebuf[0], n_lines,
+                            winding, 0);
+    }
+    if (rst->bbox.y_min <= 0) {
+        polyline_split_vert(rst->linebuf[0], n_lines,
+                            rst->linebuf[1], n_unused,
+                            rst->linebuf[0], n_lines,
+                            winding, 0);
+    }
+    rst->size[0] = n_lines[0] + n_lines[1];
+    rst->size[1] = 0;
+
+    // Short-circuit solid/empty BEFORE allocating a single byte!
+    int flags0 = get_fill_flags(rst->linebuf[0], n_lines[0], winding[0]);
+    int flags1 = get_fill_flags(rst->linebuf[0] + n_lines[0], n_lines[1], winding[1]);
+    int flags = (flags0 | flags1) ^ FLAG_COMPLEX;
+    if (flags & (FLAG_SOLID | FLAG_COMPLEX)) {
+        rst->size[0] = 0;
+        return (flags & FLAG_SOLID) ? RAST_WINDOW_SOLID : RAST_WINDOW_EMPTY;
+    }
+
+    if (!ass_alloc_bitmap(engine, bm, tile_w, tile_h, false))
+        return RAST_WINDOW_ERROR;
+    bm->left = sx0;
+    bm->top  = sy0;
+    if (!rasterizer_fill_level(engine, rst, bm->buffer, bm->stride, tile_h, bm->stride,
+                               0, n_lines, winding)) {
+        ass_free_bitmap(bm);
+        memset(bm, 0, sizeof(*bm));
+        return RAST_WINDOW_ERROR;
+    }
+    bm->w = sw;
+    bm->h = sh;
+    return RAST_WINDOW_BITMAP;
+}

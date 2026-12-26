@@ -162,9 +162,11 @@ static void composite_destruct(void *key, void *value)
 {
     CompositeHashValue *v = value;
     CompositeHashKey *k = key;
-    ass_free_bitmap(&v->bm);
+    if (!(v->shared_flags & COMPOSITE_BM_SHARED))
+        ass_free_bitmap(&v->bm);
     ass_free_bitmap(&v->bm_o);
-    ass_free_bitmap(&v->bm_s);
+    if (!(v->shared_flags & COMPOSITE_BM_S_SHARED))
+        ass_free_bitmap(&v->bm_s);
     for (size_t i = 0; i < k->bitmap_count; i++) {
         ass_cache_dec_ref(k->bitmaps[i].bm);
         ass_cache_dec_ref(k->bitmaps[i].bm_o);
@@ -458,6 +460,35 @@ static void grow_map(Cache *cache)
     free(cache->map);
     cache->map = map;
     cache->bucket_mask = mask;
+}
+
+// Lookup an existing cache item without constructing on miss or consuming key.
+// On hit, refreshes LRU position identically to ass_cache_get().
+void *ass_cache_peek(Cache *cache, void *key)
+{
+    const CacheDesc *desc = cache->desc;
+    size_t key_offs = CACHE_ITEM_SIZE + align_cache(desc->value_size);
+    ass_hashcode hash = desc->hash_func(key, ASS_HASH_INIT);
+    CacheItem *item = cache->map[hash & cache->bucket_mask];
+    while (item) {
+        if (desc->compare_func(key, (char *) item + key_offs)) {
+            assert(item->size);
+            if (!item->queue_prev || item->queue_next) {
+                if (item->queue_prev) {
+                    item->queue_next->queue_prev = item->queue_prev;
+                    *item->queue_prev = item->queue_next;
+                } else
+                    item->ref_count++;
+                *cache->queue_last = item;
+                item->queue_prev = cache->queue_last;
+                cache->queue_last = &item->queue_next;
+                item->queue_next = NULL;
+            }
+            return (char *) item + CACHE_ITEM_SIZE;
+        }
+        item = item->next;
+    }
+    return NULL;
 }
 
 // Retrieve a value corresponding to a particular cache key,
