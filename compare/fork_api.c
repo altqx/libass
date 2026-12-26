@@ -30,6 +30,8 @@
  * if the fixtures are missing, e.g. in a release tarball.
  */
 
+#include "config.h"
+
 #include <limits.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -2330,7 +2332,8 @@ static void test_parser_formats_timecode_utf8(void)
     ass_free_track(tu1);
     ass_free_track(tu2);
 
-    // 3. Invalid UTF-8 sequences with codepage="UTF-8" must fail (match iconv rejection)
+    // 3. Invalid UTF-8 sequences with codepage="UTF-8": when iconv is enabled,
+    //    they must fail (matching iconv rejection); without iconv, codepage is ignored.
     const char *bad_u8[] = {
         "[Script Info]\nScriptType: v4.00+\n; \xff\n",
         "[Script Info]\nScriptType: v4.00+\n; \xc0\x80\n",
@@ -2340,7 +2343,11 @@ static void test_parser_formats_timecode_utf8(void)
     };
     for (size_t i = 0; i < sizeof(bad_u8) / sizeof(bad_u8[0]); i++) {
         ASS_Track *tb = ass_read_memory(library, (char *) bad_u8[i], strlen(bad_u8[i]), "UTF-8");
+#ifdef CONFIG_ICONV
         CHECK(tb == NULL, "invalid UTF-8 case %zu unexpectedly succeeded", i);
+#else
+        CHECK(tb != NULL, "invalid UTF-8 case %zu unexpectedly failed without iconv", i);
+#endif
         ass_free_track(tb);
     }
 

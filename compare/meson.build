@@ -21,7 +21,7 @@ endif
 
 libass_fork_api = executable(
     'fork_api',
-    files('fork_api.c'),
+    files('fork_api.c') + config_h,
     install: false,
     include_directories: incs,
     dependencies: deps,
