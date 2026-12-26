@@ -22,6 +22,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "ass.h"
 #include "ass_shaper.h"
 
 typedef enum {
@@ -60,6 +61,14 @@ struct parser_priv {
     uint32_t *read_order_bitmap;
     int read_order_elems; // size in uint32_t units of read_order_bitmap
     int check_readorder;
+    bool read_order_indexed; // bitmap + hash set are initialized for track->events
+
+    // open-addressed hash set for ReadOrder values outside bitmap range (negative, >=1M, or sparse)
+    int32_t *ro_hash_keys;
+    uint8_t *ro_hash_state; // 0 = empty, 1 = occupied, 2 = tombstone
+    size_t ro_hash_cap;
+    size_t ro_hash_count;
+    size_t ro_hash_used;
 
     // tracks [Script Info] headers set by the script
     uint32_t header_flags;
@@ -70,21 +79,66 @@ struct parser_priv {
     long long prune_next_ts;
     int prune_deferred;
 
-    // [min Start, max Start + Duration] of each block of EVENT_BLOCK_SIZE
-    // consecutive events, used by ass_render_frame to skip inactive events
+    // Prefix-pruning support for track->events:
+    // When track->events == events_alloc_base + events_head_offset, prefix
+    // prunes advance track->events in O(1) without memmove until half-full.
+    ASS_Event *events_alloc_base;
+    int events_head_offset;
+    int events_alloc_cap;
+
+    // [min Start, max Start + Duration, min Start + Duration] of each block
+    // of EVENT_BLOCK_SIZE consecutive events (indexed by abs_eid = head_offset + eid)
     long long *event_block_start;
     long long *event_block_end;
+    long long *event_block_min_end;
     int event_block_cap;    // allocated size in blocks
-    int event_blocks_valid; // summaries are current for events [0, valid)
+    int event_blocks_valid; // summaries are current for abs_eid in [head_offset, valid)
 
     // lazy open-addressed style name -> last sid hash table
     int *style_hash;
     size_t style_hash_cap;
     int style_hash_built_n;
+    int last_style_sid;
+
+    // compiled event_format / style_format column tables
+    const char *compiled_event_format_ptr;
+    char *compiled_event_format_str;
+    uint8_t *event_field_ids;
+    int n_event_fields;
+    bool event_format_is_std_ass;
+
+    const char *compiled_style_format_ptr;
+    char *compiled_style_format_str;
+    uint8_t *style_field_ids;
+    int n_style_fields;
 
     // bumped by ass_track_reset_layout_state; event render_priv from an
     // older epoch is treated as absent (no collision placement history)
     unsigned layout_epoch;
 };
+
+#define EVENT_BLOCK_SHIFT 6
+#define EVENT_BLOCK_SIZE (1 << EVENT_BLOCK_SHIFT)
+
+static inline bool ass_events_are_managed(const ASS_Track *track)
+{
+    const ASS_ParserPriv *pp = track->parser_priv;
+    if (!pp || !pp->events_alloc_base)
+        return false;
+    return track->events == (pp->events_head_offset
+                                 ? pp->events_alloc_base + pp->events_head_offset
+                                 : pp->events_alloc_base);
+}
+
+static inline int ass_events_head_offset(const ASS_Track *track)
+{
+    const ASS_ParserPriv *pp = track->parser_priv;
+    if (pp && pp->events_alloc_base && pp->events_head_offset > 0 &&
+        track->events == pp->events_alloc_base + pp->events_head_offset)
+        return pp->events_head_offset;
+    return 0;
+}
+
+bool ass_update_event_blocks(ASS_Track *track);
 
 #endif /* LIBASS_PRIV_H */

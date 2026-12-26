@@ -4200,56 +4200,71 @@ static ASS_Image *ass_free_image(ASS_Renderer *render_priv, ASS_Image *img) {
     return next;
 }
 
-#define EVENT_BLOCK_SHIFT 6
-#define EVENT_BLOCK_SIZE (1 << EVENT_BLOCK_SHIFT)
-
 /**
  * \brief Bring the per-block event timing summaries up to date.
  * Only blocks at or after event_blocks_valid are recomputed, and nothing
  * is written to the track if the summaries are already current.
  * \return false if the summaries could not be allocated
  */
-static bool update_event_blocks(ASS_Track *track)
+bool ass_update_event_blocks(ASS_Track *track)
 {
     ASS_ParserPriv *parser_priv = track->parser_priv;
+    int head = ass_events_head_offset(track);
     int n_events = track->n_events;
-    // keep block arithmetic and skipping in ass_render_frame within int
-    if (n_events > INT_MAX - EVENT_BLOCK_SIZE)
-        return false;
-    if (parser_priv->event_blocks_valid == n_events)
+    if (n_events <= 0) {
+        parser_priv->event_blocks_valid = head;
         return true;
-    int n_blocks = (n_events + EVENT_BLOCK_SIZE - 1) >> EVENT_BLOCK_SHIFT;
+    }
+    // keep block arithmetic and skipping in ass_render_frame within int
+    if (n_events > INT_MAX - EVENT_BLOCK_SIZE - head)
+        return false;
+    int abs_end = head + n_events;
+    if (parser_priv->event_blocks_valid == abs_end)
+        return true;
+    int n_blocks = (abs_end + EVENT_BLOCK_SIZE - 1) >> EVENT_BLOCK_SHIFT;
 
     if (n_blocks > parser_priv->event_block_cap) {
+        int doubled = parser_priv->event_block_cap <= INT_MAX / 2
+                          ? parser_priv->event_block_cap * 2
+                          : INT_MAX;
+        int new_cap = FFMAX(n_blocks, doubled);
         long long *start = ass_realloc_array(parser_priv->event_block_start,
-                                             n_blocks, sizeof(*start));
+                                             new_cap, sizeof(*start));
         if (!start)
             return false;
         parser_priv->event_block_start = start;
         long long *end = ass_realloc_array(parser_priv->event_block_end,
-                                           n_blocks, sizeof(*end));
+                                           new_cap, sizeof(*end));
         if (!end)
             return false;
         parser_priv->event_block_end = end;
-        parser_priv->event_block_cap = n_blocks;
+        long long *min_end = ass_realloc_array(parser_priv->event_block_min_end,
+                                               new_cap, sizeof(*min_end));
+        if (!min_end)
+            return false;
+        parser_priv->event_block_min_end = min_end;
+        parser_priv->event_block_cap = new_cap;
     }
 
-    int valid = FFMIN(parser_priv->event_blocks_valid, n_events);
+    int valid = FFMAX(head, FFMIN(parser_priv->event_blocks_valid, abs_end));
+    ASS_Event *base = head ? parser_priv->events_alloc_base : track->events;
     for (int b = valid >> EVENT_BLOCK_SHIFT; b < n_blocks; b++) {
-        int first = b << EVENT_BLOCK_SHIFT;
-        int last = FFMIN(first + EVENT_BLOCK_SIZE, n_events);
-        long long min_start = LLONG_MAX, max_end = LLONG_MIN;
+        int first = FFMAX(b << EVENT_BLOCK_SHIFT, head);
+        int last = FFMIN((b + 1) << EVENT_BLOCK_SHIFT, abs_end);
+        long long min_start = LLONG_MAX, max_end = LLONG_MIN, min_end_v = LLONG_MAX;
         for (int i = first; i < last; i++) {
-            ASS_Event *event = track->events + i;
+            ASS_Event *event = base + i;
             // same expression as the activity check in ass_render_frame
             long long end = event->Start + event->Duration;
             min_start = FFMIN(min_start, event->Start);
             max_end = FFMAX(max_end, end);
+            min_end_v = FFMIN(min_end_v, end);
         }
         parser_priv->event_block_start[b] = min_start;
         parser_priv->event_block_end[b] = max_end;
+        parser_priv->event_block_min_end[b] = min_end_v;
     }
-    parser_priv->event_blocks_valid = n_events;
+    parser_priv->event_blocks_valid = abs_end;
     return true;
 }
 
@@ -4368,22 +4383,26 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
 
     // render events separately
     ASS_ParserPriv *parser_priv = track->parser_priv;
-    bool use_blocks = update_event_blocks(track);
+    bool use_blocks = ass_update_event_blocks(track);
+    int head = ass_events_head_offset(track);
+    int abs_end = head + track->n_events;
+    int n_blocks = (abs_end + EVENT_BLOCK_SIZE - 1) >> EVENT_BLOCK_SHIFT;
+    ASS_Event *base = head ? parser_priv->events_alloc_base : track->events;
     int cnt = 0;
-    for (int i = 0; i < track->n_events; i++) {
+    for (int i = head; i < abs_end; i++) {
         // skip whole blocks without any event active at now
-        if (use_blocks && !(i & (EVENT_BLOCK_SIZE - 1))) {
+        if (use_blocks && (i == head || !(i & (EVENT_BLOCK_SIZE - 1)))) {
             int b = i >> EVENT_BLOCK_SHIFT;
-            int n_blocks =
-                (track->n_events + EVENT_BLOCK_SIZE - 1) >> EVENT_BLOCK_SHIFT;
             while (b < n_blocks && (parser_priv->event_block_start[b] > now ||
                                     parser_priv->event_block_end[b] <= now))
                 b++;
             if (b == n_blocks)
                 break;
-            i = b << EVENT_BLOCK_SHIFT;
+            int block_start = b << EVENT_BLOCK_SHIFT;
+            if (block_start > i)
+                i = block_start;
         }
-        ASS_Event *event = track->events + i;
+        ASS_Event *event = base + i;
         // & instead of && lets compilers that keep it branchless (e.g. gcc)
         // take a single, rarely taken branch: Start <= now on its own is
         // unpredictable for events that are not in time order
@@ -4399,23 +4418,7 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
     if (track->parser_priv->prune_delay >= 0) {
         long long deadline = now - track->parser_priv->prune_delay;
         if (deadline > parser_priv->prune_next_ts) {
-            if (track->n_events < 256) {
-                ass_prune_events(track, deadline);
-            } else {
-                int expired_block_events = 0;
-                if (parser_priv->event_blocks_valid == track->n_events) {
-                    int n_blocks = track->n_events >> EVENT_BLOCK_SHIFT;
-                    int b = 0;
-                    while (b < n_blocks && parser_priv->event_block_end[b] < deadline)
-                        b++;
-                    expired_block_events = b << EVENT_BLOCK_SHIFT;
-                }
-                int batch_threshold = FFMAX(64, track->n_events >> 5);
-                if (expired_block_events >= batch_threshold ||
-                    ++parser_priv->prune_deferred >= 64) {
-                    ass_prune_events(track, deadline);
-                }
-            }
+            ass_prune_events(track, deadline);
         }
     }
 

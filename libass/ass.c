@@ -39,6 +39,10 @@
 #include "ass_shaper.h"
 #include "ass_string.h"
 
+#ifdef __wasm_simd128__
+#include <wasm_simd128.h>
+#endif
+
 #define ass_atof(STR) (ass_strtod((STR),NULL))
 
 static const char *const ass_style_format =
@@ -67,17 +71,28 @@ int ass_library_version(void)
 void ass_free_track(ASS_Track *track)
 {
     int i;
+    ASS_Event *events_base;
 
     if (!track)
         return;
 
+    events_base = ass_events_are_managed(track)
+                      ? track->parser_priv->events_alloc_base
+                      : track->events;
     if (track->parser_priv) {
         free(track->parser_priv->read_order_bitmap);
+        free(track->parser_priv->ro_hash_keys);
+        free(track->parser_priv->ro_hash_state);
         free(track->parser_priv->fontname);
         free(track->parser_priv->fontdata);
         free(track->parser_priv->event_block_start);
         free(track->parser_priv->event_block_end);
+        free(track->parser_priv->event_block_min_end);
         free(track->parser_priv->style_hash);
+        free(track->parser_priv->compiled_event_format_str);
+        free(track->parser_priv->event_field_ids);
+        free(track->parser_priv->compiled_style_format_str);
+        free(track->parser_priv->style_field_ids);
         free(track->parser_priv);
         track->parser_priv = NULL;
     }
@@ -93,7 +108,7 @@ void ass_free_track(ASS_Track *track)
         for (i = 0; i < track->n_events; ++i)
             ass_free_event(track, i);
     }
-    free(track->events);
+    free(events_base);
     free(track->name);
     free(track);
 }
@@ -108,9 +123,12 @@ int ass_alloc_style(ASS_Track *track)
     assert(track->n_styles <= track->max_styles);
 
     if (track->n_styles == track->max_styles) {
-        if (track->max_styles >= FFMIN(SIZE_MAX, INT_MAX) - ASS_STYLES_ALLOC)
+        int lim = FFMIN(SIZE_MAX, INT_MAX);
+        if (track->max_styles >= lim - ASS_STYLES_ALLOC)
             return -1;
-        int new_max = track->max_styles + ASS_STYLES_ALLOC;
+        int new_max = track->max_styles < (lim - ASS_STYLES_ALLOC) / 2
+                          ? track->max_styles * 2 + ASS_STYLES_ALLOC
+                          : lim;
         if (!ASS_REALLOC_ARRAY(track->styles, new_max))
             return -1;
         track->max_styles = new_max;
@@ -122,22 +140,58 @@ int ass_alloc_style(ASS_Track *track)
     return sid;
 }
 
+static void compact_events_to_base(ASS_Track *track)
+{
+    ASS_ParserPriv *pp = track->parser_priv;
+    if (!ass_events_head_offset(track))
+        return;
+    if (track->n_events > 0)
+        memmove(pp->events_alloc_base, track->events,
+                (size_t) track->n_events * sizeof(ASS_Event));
+    track->events = pp->events_alloc_base;
+    track->max_events = pp->events_alloc_cap;
+    pp->events_head_offset = 0;
+    pp->event_blocks_valid = 0;
+}
+
 /// \brief Allocate a new event struct
 /// \param track track
 /// \return event id or negative value on failure
 int ass_alloc_event(ASS_Track *track)
 {
     int eid;
+    ASS_ParserPriv *pp = track->parser_priv;
 
     assert(track->n_events <= track->max_events);
 
     if (track->n_events == track->max_events) {
-        if (track->max_events >= FFMIN(SIZE_MAX, INT_MAX) / 2)
-            return -1;
-        int new_max = track->max_events * 2 + 1;
-        if (!ASS_REALLOC_ARRAY(track->events, new_max))
-            return -1;
-        track->max_events = new_max;
+        bool compacted = false;
+        if (ass_events_head_offset(track) > 0) {
+            compact_events_to_base(track);
+            compacted = true;
+        }
+        // Grow when still full, or when compaction reclaimed < 25% capacity
+        // (avoids O(N^2) ping-pong on interleaved single-event prune + alloc).
+        if (track->n_events == track->max_events ||
+            (compacted && track->n_events >= track->max_events - track->max_events / 4)) {
+            if (track->max_events >= FFMIN(SIZE_MAX, INT_MAX) / 2) {
+                if (track->n_events == track->max_events)
+                    return -1;
+            } else {
+                int new_max = track->max_events * 2 + 1;
+                if (!ASS_REALLOC_ARRAY(track->events, new_max)) {
+                    if (track->n_events == track->max_events)
+                        return -1;
+                } else {
+                    track->max_events = new_max;
+                    if (pp) {
+                        pp->events_alloc_base = track->events;
+                        pp->events_alloc_cap = new_max;
+                        pp->events_head_offset = 0;
+                    }
+                }
+            }
+        }
     }
 
     eid = track->n_events++;
@@ -147,10 +201,14 @@ int ass_alloc_event(ASS_Track *track)
     return eid;
 }
 
+static inline void clear_read_order_bit(ASS_Track *track, int id);
+
 void ass_free_event(ASS_Track *track, int eid)
 {
     ASS_Event *event = track->events + eid;
 
+    if (track->parser_priv && track->parser_priv->read_order_indexed)
+        clear_read_order_bit(track, event->ReadOrder);
     free(event->Name);
     free(event->Effect);
     free(event->Text);
@@ -168,58 +226,200 @@ void ass_free_style(ASS_Track *track, int sid)
     ass_style_hash_invalidate(track);
 }
 
+static inline uint32_t ro_hash32(int32_t id)
+{
+    uint32_t x = (uint32_t) id;
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+static bool ro_hash_rehash(ASS_ParserPriv *pp, size_t min_cap)
+{
+    if (min_cap > SIZE_MAX / (2 * sizeof(int32_t)))
+        return false;
+    size_t cap = 64;
+    while (cap < min_cap)
+        cap <<= 1;
+    int32_t *keys = malloc(cap * sizeof(int32_t));
+    uint8_t *state = calloc(cap, sizeof(uint8_t));
+    if (!keys || !state) {
+        free(keys);
+        free(state);
+        return false;
+    }
+    size_t mask = cap - 1;
+    for (size_t i = 0; i < pp->ro_hash_cap; i++) {
+        if (pp->ro_hash_state[i] == 1) {
+            int32_t k = pp->ro_hash_keys[i];
+            size_t pos = ro_hash32(k) & mask;
+            while (state[pos] == 1)
+                pos = (pos + 1) & mask;
+            keys[pos] = k;
+            state[pos] = 1;
+        }
+    }
+    free(pp->ro_hash_keys);
+    free(pp->ro_hash_state);
+    pp->ro_hash_keys = keys;
+    pp->ro_hash_state = state;
+    pp->ro_hash_cap = cap;
+    pp->ro_hash_used = pp->ro_hash_count;
+    return true;
+}
+
+static int ro_hash_test_and_set(ASS_ParserPriv *pp, int32_t id)
+{
+    if (pp->ro_hash_cap == 0 || (pp->ro_hash_used + 1) * 10 >= pp->ro_hash_cap * 7) {
+        size_t need = (pp->ro_hash_count + 1) * 2;
+        if (!ro_hash_rehash(pp, need < 64 ? 64 : need))
+            return -1;
+    }
+    size_t mask = pp->ro_hash_cap - 1;
+    size_t pos = ro_hash32(id) & mask;
+    size_t first_tomb = (size_t) -1;
+    while (1) {
+        uint8_t st = pp->ro_hash_state[pos];
+        if (st == 0) {
+            size_t dst = first_tomb != (size_t) -1 ? first_tomb : pos;
+            if (first_tomb == (size_t) -1)
+                pp->ro_hash_used++;
+            pp->ro_hash_keys[dst] = id;
+            pp->ro_hash_state[dst] = 1;
+            pp->ro_hash_count++;
+            return 0;
+        }
+        if (st == 1 && pp->ro_hash_keys[pos] == id)
+            return 1;
+        if (st == 2 && first_tomb == (size_t) -1)
+            first_tomb = pos;
+        pos = (pos + 1) & mask;
+    }
+}
+
+static void ro_hash_clear(ASS_ParserPriv *pp, int32_t id)
+{
+    if (!pp->ro_hash_cap)
+        return;
+    size_t mask = pp->ro_hash_cap - 1;
+    size_t pos = ro_hash32(id) & mask;
+    while (1) {
+        uint8_t st = pp->ro_hash_state[pos];
+        if (st == 0)
+            return;
+        if (st == 1 && pp->ro_hash_keys[pos] == id) {
+            pp->ro_hash_state[pos] = 2;
+            pp->ro_hash_count--;
+            return;
+        }
+        pos = (pos + 1) & mask;
+    }
+}
+
+static void reset_read_order_index(ASS_ParserPriv *pp)
+{
+    free(pp->read_order_bitmap);
+    pp->read_order_bitmap = NULL;
+    pp->read_order_elems = 0;
+    free(pp->ro_hash_keys);
+    free(pp->ro_hash_state);
+    pp->ro_hash_keys = NULL;
+    pp->ro_hash_state = NULL;
+    pp->ro_hash_cap = 0;
+    pp->ro_hash_count = 0;
+    pp->ro_hash_used = 0;
+    pp->read_order_indexed = false;
+}
+
+#define RO_BITMAP_MAX_ID (1024 * 1024)
+
+static inline bool ro_use_bitmap(ASS_Track *track, int id)
+{
+    if (id < 0 || id >= RO_BITMAP_MAX_ID)
+        return false;
+    ASS_ParserPriv *pp = track->parser_priv;
+    if (id < pp->read_order_elems * 32)
+        return true;
+    int sparse_limit = track->n_events >= RO_BITMAP_MAX_ID / 4
+                           ? RO_BITMAP_MAX_ID
+                           : FFMAX(4096, track->n_events * 4);
+    return id <= sparse_limit;
+}
+
 static int resize_read_order_bitmap(ASS_Track *track, int max_id)
 {
-    // Don't allow malicious files to OOM us easily. Also avoids int overflows.
-    if (max_id < 0 || max_id >= 10 * 1024 * 1024 * 8)
-        goto fail;
-    assert(track->parser_priv->read_order_bitmap || !track->parser_priv->read_order_elems);
-    if (max_id >= track->parser_priv->read_order_elems * 32) {
-        int oldelems = track->parser_priv->read_order_elems;
+    ASS_ParserPriv *pp = track->parser_priv;
+    if (max_id < 0 || max_id >= RO_BITMAP_MAX_ID)
+        return -1;
+    assert(pp->read_order_bitmap || !pp->read_order_elems);
+    if (max_id >= pp->read_order_elems * 32) {
+        int oldelems = pp->read_order_elems;
         int elems = ((max_id + 31) / 32 + 1) * 2;
+        if (elems > RO_BITMAP_MAX_ID / 32)
+            elems = RO_BITMAP_MAX_ID / 32;
         assert(elems >= oldelems);
-        track->parser_priv->read_order_elems = elems;
         void *new_bitmap =
-            realloc(track->parser_priv->read_order_bitmap, elems * 4);
+            realloc(pp->read_order_bitmap, (size_t) elems * 4);
         if (!new_bitmap)
-            goto fail;
-        track->parser_priv->read_order_bitmap = new_bitmap;
-        memset(track->parser_priv->read_order_bitmap + oldelems, 0,
-               (elems - oldelems) * 4);
+            return -1;
+        pp->read_order_bitmap = new_bitmap;
+        pp->read_order_elems = elems;
+        memset(pp->read_order_bitmap + oldelems, 0,
+               (size_t) (elems - oldelems) * 4);
+
+        // Migrate any hash-set keys now covered by [0, elems * 32) into the
+        // bitmap so each indexed id lives in exactly one structure.
+        if (pp->ro_hash_count > 0) {
+            int limit = elems * 32;
+            for (size_t i = 0; i < pp->ro_hash_cap; i++) {
+                if (pp->ro_hash_state[i] == 1) {
+                    int32_t k = pp->ro_hash_keys[i];
+                    if (k >= 0 && k < limit) {
+                        pp->read_order_bitmap[k >> 5] |= 1u << (k & 0x1F);
+                        pp->ro_hash_state[i] = 2;
+                        pp->ro_hash_count--;
+                    }
+                }
+            }
+            if (pp->ro_hash_count == 0) {
+                memset(pp->ro_hash_state, 0, pp->ro_hash_cap);
+                pp->ro_hash_used = 0;
+            }
+        }
     }
     return 0;
-
-fail:
-    free(track->parser_priv->read_order_bitmap);
-    track->parser_priv->read_order_bitmap = NULL;
-    track->parser_priv->read_order_elems = 0;
-    return -1;
 }
 
 static int test_and_set_read_order_bit(ASS_Track *track, int id)
 {
-    if (resize_read_order_bitmap(track, id) < 0)
-        return -1;
-    int index = id >> 5;
-    uint32_t bit = 1u << (id & 0x1F);
-    if (track->parser_priv->read_order_bitmap[index] & bit)
-        return 1;
-    track->parser_priv->read_order_bitmap[index] |= bit;
-    return 0;
+    ASS_ParserPriv *pp = track->parser_priv;
+    if (ro_use_bitmap(track, id) && resize_read_order_bitmap(track, id) == 0) {
+        int index = id >> 5;
+        uint32_t bit = 1u << (id & 0x1F);
+        if (pp->read_order_bitmap[index] & bit)
+            return 1;
+        pp->read_order_bitmap[index] |= bit;
+        return 0;
+    }
+    return ro_hash_test_and_set(pp, id);
 }
 
 static inline void clear_read_order_bit(ASS_Track *track, int id)
 {
-    // we previously loaded a packet with an invalid ReadOrder field
-    // (or int overflow) and decided to just skip checking for duplicates
-    if (id < 0)
-        return;
-
-    int index = id >> 5;
-    if (index < track->parser_priv->read_order_elems) {
-        uint32_t mask = ~(1u << (id & 0x1F));
-        track->parser_priv->read_order_bitmap[index] &= mask;
+    ASS_ParserPriv *pp = track->parser_priv;
+    if (id >= 0) {
+        int index = id >> 5;
+        if (index < pp->read_order_elems) {
+            uint32_t mask = ~(1u << (id & 0x1F));
+            pp->read_order_bitmap[index] &= mask;
+            return;
+        }
     }
+    if (pp->ro_hash_count)
+        ro_hash_clear(pp, id);
 }
 
 static inline void update_prune_ts(ASS_Track *track, const long long ts)
@@ -256,17 +456,44 @@ static void set_default_style(ASS_Style *style)
     style->MarginL = style->MarginR = style->MarginV = 20;
 }
 
+static inline bool parse_scnd32(const char **pp, int32_t *out)
+{
+    const char *p = *pp;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\f' || *p == '\v')
+        p++;
+    int neg = 0;
+    if (*p == '-') {
+        neg = 1;
+        p++;
+    } else if (*p == '+') {
+        p++;
+    }
+    unsigned d = (unsigned) ((unsigned char) *p - (unsigned char) '0');
+    if (d > 9u)
+        return false;
+    uint32_t v = d;
+    p++;
+    while ((d = (unsigned) ((unsigned char) *p - (unsigned char) '0')) <= 9u) {
+        v = v * 10u + d;
+        p++;
+    }
+    *out = neg ? (int32_t) (0u - v) : (int32_t) v;
+    *pp = p;
+    return true;
+}
+
 static long long string2timecode(ASS_Library *library, char *p)
 {
     int32_t h, m, s, ms;
-    long long tm;
-    int res = sscanf(p, "%" SCNd32 ":%" SCNd32 ":%" SCNd32 ".%" SCNd32, &h, &m, &s, &ms);
-    if (res < 4) {
+    const char *q = p;
+    if (!parse_scnd32(&q, &h) || *q++ != ':' ||
+        !parse_scnd32(&q, &m) || *q++ != ':' ||
+        !parse_scnd32(&q, &s) || *q++ != '.' ||
+        !parse_scnd32(&q, &ms)) {
         ass_msg(library, MSGL_WARN, "Bad timestamp");
         return 0;
     }
-    tm = ((h * 60LL + m) * 60 + s) * 1000 + ms * 10LL;
-    return tm;
+    return ((h * 60LL + m) * 60 + s) * 1000 + ms * 10LL;
 }
 
 static int read_digits(char **str, unsigned base, uint32_t *res)
@@ -332,6 +559,20 @@ static int mystrtou32_modulo(char **p, unsigned base, uint32_t *res)
 
 static int32_t parse_int_header(char *str)
 {
+    // Fast path for plain non-negative ASCII decimal integers (99.9% of Layer/Margin values)
+    unsigned char c0 = (unsigned char) str[0];
+    if ((unsigned) (c0 - (unsigned char) '0') <= 9u &&
+        !(c0 == '0' && (str[1] == 'x' || str[1] == 'X'))) {
+        uint32_t val = (uint32_t) (c0 - (unsigned char) '0');
+        const char *p = str + 1;
+        unsigned d;
+        while ((d = (unsigned) ((unsigned char) *p - (unsigned char) '0')) <= 9u) {
+            val = val * 10u + d;
+            p++;
+        }
+        return (int32_t) val;
+    }
+
     uint32_t val = 0;
     unsigned base;
 
@@ -481,6 +722,126 @@ static char *next_token(char **str, bool rtrim)
     return start;
 }
 
+enum {
+    EF_UNKNOWN = 0,
+    EF_LAYER,
+    EF_START,
+    EF_END,
+    EF_STYLE,
+    EF_NAME,
+    EF_MARGINL,
+    EF_MARGINR,
+    EF_MARGINV,
+    EF_EFFECT,
+    EF_TEXT
+};
+
+static bool compile_event_format(ASS_Track *track)
+{
+    ASS_ParserPriv *pp = track->parser_priv;
+    const char *fmt = track->event_format;
+    if (pp->compiled_event_format_ptr == fmt && pp->event_field_ids)
+        return true;
+    if (pp->compiled_event_format_str && strcmp(pp->compiled_event_format_str, fmt) == 0) {
+        pp->compiled_event_format_ptr = fmt;
+        return true;
+    }
+
+    char *copy = strdup(fmt);
+    if (!copy)
+        return false;
+    char *saved = strdup(fmt);
+    if (!saved) {
+        free(copy);
+        return false;
+    }
+
+    int cap = 16, n = 0;
+    uint8_t *ids = malloc((size_t) cap);
+    if (!ids) {
+        free(copy);
+        free(saved);
+        return false;
+    }
+
+    char *q = copy;
+    char *tname;
+    while ((tname = next_token(&q, true)) != NULL) {
+        if (n == cap) {
+            cap *= 2;
+            uint8_t *nids = realloc(ids, (size_t) cap);
+            if (!nids) {
+                free(ids);
+                free(copy);
+                free(saved);
+                return false;
+            }
+            ids = nids;
+        }
+        uint8_t id = EF_UNKNOWN;
+        if (ass_strcasecmp(tname, "Text") == 0)
+            id = EF_TEXT;
+        else if (ass_strcasecmp(tname, "Layer") == 0)
+            id = EF_LAYER;
+        else if (ass_strcasecmp(tname, "Start") == 0)
+            id = EF_START;
+        else if (ass_strcasecmp(tname, "End") == 0 || ass_strcasecmp(tname, "Duration") == 0)
+            id = EF_END;
+        else if (ass_strcasecmp(tname, "Style") == 0)
+            id = EF_STYLE;
+        else if (ass_strcasecmp(tname, "Name") == 0 || ass_strcasecmp(tname, "Actor") == 0)
+            id = EF_NAME;
+        else if (ass_strcasecmp(tname, "MarginL") == 0)
+            id = EF_MARGINL;
+        else if (ass_strcasecmp(tname, "MarginR") == 0)
+            id = EF_MARGINR;
+        else if (ass_strcasecmp(tname, "MarginV") == 0)
+            id = EF_MARGINV;
+        else if (ass_strcasecmp(tname, "Effect") == 0)
+            id = EF_EFFECT;
+        ids[n++] = id;
+    }
+    free(copy);
+
+    free(pp->compiled_event_format_str);
+    free(pp->event_field_ids);
+    pp->compiled_event_format_str = saved;
+    pp->compiled_event_format_ptr = fmt;
+    pp->event_field_ids = ids;
+    pp->n_event_fields = n;
+    pp->event_format_is_std_ass =
+        (n == 10 &&
+         ids[0] == EF_LAYER && ids[1] == EF_START && ids[2] == EF_END &&
+         ids[3] == EF_STYLE && ids[4] == EF_NAME && ids[5] == EF_MARGINL &&
+         ids[6] == EF_MARGINR && ids[7] == EF_MARGINV && ids[8] == EF_EFFECT &&
+         ids[9] == EF_TEXT);
+    return true;
+}
+
+static inline char *dup_rtrimmed_text(const char *p)
+{
+    size_t len = strlen(p);
+    while (len > 0 && (p[len - 1] == '\r' || p[len - 1] == '\t' || p[len - 1] == ' '))
+        len--;
+    char *dst = malloc(len + 1);
+    if (dst) {
+        if (len)
+            memcpy(dst, p, len);
+        dst[len] = '\0';
+    }
+    return dst;
+}
+
+static inline char *dup_token_str(const char *token, char **field)
+{
+    char *new_str = strdup(token);
+    if (new_str) {
+        free(*field);
+        *field = new_str;
+    }
+    return new_str;
+}
+
 /**
  * \brief Parse the tail of Dialogue line
  * \param track track
@@ -492,51 +853,57 @@ static int process_event_tail(ASS_Track *track, ASS_Event *event,
                               char *str, int n_ignored)
 {
     char *token;
-    char *tname;
     char *p = str;
-    int i;
-    ASS_Event *target = event;
 
-    char *format = strdup(track->event_format);
-    if (!format)
+    if (!compile_event_format(track))
         return -1;
-    char *q = format;           // format scanning pointer
 
-    for (i = 0; i < n_ignored; ++i) {
-        NEXTVAL(q, tname);
+    ASS_ParserPriv *pp = track->parser_priv;
+    const uint8_t *fields = pp->event_field_ids;
+    int n_fields = pp->n_event_fields;
+
+    // Straight-line fast path for standard ASS format (99.9% of scripts & Matroska chunks)
+    if (pp->event_format_is_std_ass && (n_ignored == 0 || n_ignored == 3)) {
+        do {
+            if (n_ignored == 0) {
+                NEXTVAL(p, token); event->Layer = parse_int_header(token);
+                NEXTVAL(p, token); event->Start = string2timecode(track->library, token);
+                NEXTVAL(p, token); event->Duration = string2timecode(track->library, token);
+            }
+            NEXTVAL(p, token); event->Style = ass_lookup_style(track, token);
+            NEXTVAL(p, token); dup_token_str(token, &event->Name);
+            NEXTVAL(p, token); event->MarginL = parse_int_header(token);
+            NEXTVAL(p, token); event->MarginR = parse_int_header(token);
+            NEXTVAL(p, token); event->MarginV = parse_int_header(token);
+            NEXTVAL(p, token); dup_token_str(token, &event->Effect);
+            event->Text = dup_rtrimmed_text(p);
+            event->Duration -= event->Start;
+            return event->Text ? 0 : -1;
+        } while (0);
+        return 1;
     }
 
-    while (1) {
-        NEXTNAME(q, tname);
-        if (ass_strcasecmp(tname, "Text") == 0) {
-            event->Text = strdup(p);
-            if (event->Text && *event->Text != 0) {
-                char *end = event->Text + strlen(event->Text);
-                while (end > event->Text &&
-                       (end[-1] == '\r' || end[-1] == '\t' || end[-1] == ' '))
-                    *--end = 0;
-            }
+    for (int i = n_ignored; i < n_fields; i++) {
+        uint8_t fid = fields[i];
+        if (fid == EF_TEXT) {
+            event->Text = dup_rtrimmed_text(p);
             event->Duration -= event->Start;
-            free(format);
-            return event->Text ? 0 : -1;           // "Text" is always the last
+            return event->Text ? 0 : -1;
         }
         NEXTVAL(p, token);
-
-        ALIAS(End, Duration)    // temporarily store end timecode in event->Duration
-        ALIAS(Actor, Name)      // both variants are used in files
-        PARSE_START
-            INTVAL(Layer)
-            STYLEVAL(Style)
-            STRVAL(Name)
-            STRVAL(Effect)
-            INTVAL(MarginL)
-            INTVAL(MarginR)
-            INTVAL(MarginV)
-            TIMEVAL(Start)
-            TIMEVAL(Duration)
-        PARSE_END
+        switch (fid) {
+        case EF_LAYER:   event->Layer = parse_int_header(token); break;
+        case EF_STYLE:   event->Style = ass_lookup_style(track, token); break;
+        case EF_NAME:    dup_token_str(token, &event->Name); break;
+        case EF_EFFECT:  dup_token_str(token, &event->Effect); break;
+        case EF_MARGINL: event->MarginL = parse_int_header(token); break;
+        case EF_MARGINR: event->MarginR = parse_int_header(token); break;
+        case EF_MARGINV: event->MarginV = parse_int_header(token); break;
+        case EF_START:   event->Start = string2timecode(track->library, token); break;
+        case EF_END:     event->Duration = string2timecode(track->library, token); break;
+        default: break;
+        }
     }
-    free(format);
     return 1;
 }
 
@@ -663,13 +1030,98 @@ void ass_process_force_style(ASS_Track *track)
  * \param str string to parse, zero-terminated
  * Allocates a new style struct.
 */
+enum {
+    SF_UNKNOWN = 0,
+    SF_NAME, SF_FONTNAME, SF_PRIMARY, SF_SECONDARY, SF_OUTLINE_COL, SF_BACK,
+    SF_ALPHALEVEL, SF_FONTSIZE, SF_BOLD, SF_ITALIC, SF_UNDERLINE, SF_STRIKEOUT,
+    SF_SPACING, SF_ANGLE, SF_BORDERSTYLE, SF_ALIGNMENT, SF_MARGINL, SF_MARGINR,
+    SF_MARGINV, SF_ENCODING, SF_SCALEX, SF_SCALEY, SF_OUTLINE, SF_SHADOW
+};
+
+static bool compile_style_format(ASS_Track *track)
+{
+    ASS_ParserPriv *pp = track->parser_priv;
+    const char *fmt = track->style_format;
+    if (pp->compiled_style_format_ptr == fmt && pp->style_field_ids)
+        return true;
+    if (pp->compiled_style_format_str && strcmp(pp->compiled_style_format_str, fmt) == 0) {
+        pp->compiled_style_format_ptr = fmt;
+        return true;
+    }
+
+    char *copy = strdup(fmt);
+    if (!copy)
+        return false;
+    char *saved = strdup(fmt);
+    if (!saved) {
+        free(copy);
+        return false;
+    }
+
+    int cap = 32, n = 0;
+    uint8_t *ids = malloc((size_t) cap);
+    if (!ids) {
+        free(copy);
+        free(saved);
+        return false;
+    }
+
+    char *q = copy;
+    char *tname;
+    while ((tname = next_token(&q, true)) != NULL) {
+        if (n == cap) {
+            cap *= 2;
+            uint8_t *nids = realloc(ids, (size_t) cap);
+            if (!nids) {
+                free(ids);
+                free(copy);
+                free(saved);
+                return false;
+            }
+            ids = nids;
+        }
+        uint8_t id = SF_UNKNOWN;
+        if (!ass_strcasecmp(tname, "Name")) id = SF_NAME;
+        else if (!ass_strcasecmp(tname, "Fontname")) id = SF_FONTNAME;
+        else if (!ass_strcasecmp(tname, "PrimaryColour")) id = SF_PRIMARY;
+        else if (!ass_strcasecmp(tname, "SecondaryColour")) id = SF_SECONDARY;
+        else if (!ass_strcasecmp(tname, "OutlineColour")) id = SF_OUTLINE_COL;
+        else if (!ass_strcasecmp(tname, "BackColour")) id = SF_BACK;
+        else if (!ass_strcasecmp(tname, "AlphaLevel")) id = SF_ALPHALEVEL;
+        else if (!ass_strcasecmp(tname, "Fontsize")) id = SF_FONTSIZE;
+        else if (!ass_strcasecmp(tname, "Bold")) id = SF_BOLD;
+        else if (!ass_strcasecmp(tname, "Italic")) id = SF_ITALIC;
+        else if (!ass_strcasecmp(tname, "Underline")) id = SF_UNDERLINE;
+        else if (!ass_strcasecmp(tname, "StrikeOut")) id = SF_STRIKEOUT;
+        else if (!ass_strcasecmp(tname, "Spacing")) id = SF_SPACING;
+        else if (!ass_strcasecmp(tname, "Angle")) id = SF_ANGLE;
+        else if (!ass_strcasecmp(tname, "BorderStyle")) id = SF_BORDERSTYLE;
+        else if (!ass_strcasecmp(tname, "Alignment")) id = SF_ALIGNMENT;
+        else if (!ass_strcasecmp(tname, "MarginL")) id = SF_MARGINL;
+        else if (!ass_strcasecmp(tname, "MarginR")) id = SF_MARGINR;
+        else if (!ass_strcasecmp(tname, "MarginV")) id = SF_MARGINV;
+        else if (!ass_strcasecmp(tname, "Encoding")) id = SF_ENCODING;
+        else if (!ass_strcasecmp(tname, "ScaleX")) id = SF_SCALEX;
+        else if (!ass_strcasecmp(tname, "ScaleY")) id = SF_SCALEY;
+        else if (!ass_strcasecmp(tname, "Outline")) id = SF_OUTLINE;
+        else if (!ass_strcasecmp(tname, "Shadow")) id = SF_SHADOW;
+        ids[n++] = id;
+    }
+    free(copy);
+
+    free(pp->compiled_style_format_str);
+    free(pp->style_field_ids);
+    pp->compiled_style_format_str = saved;
+    pp->compiled_style_format_ptr = fmt;
+    pp->style_field_ids = ids;
+    pp->n_style_fields = n;
+    return true;
+}
+
 static int process_style(ASS_Track *track, char *str)
 {
     char *token;
-    char *tname;
     char *p = str;
-    char *format;
-    char *q;                    // format scanning pointer
     int sid;
     ASS_Style *style;
     ASS_Style *target;
@@ -677,6 +1129,7 @@ static int process_style(ASS_Track *track, char *str)
     if (!track->style_format) {
         // no style format header
         // probably an ancient script version
+        track->parser_priv->compiled_style_format_ptr = NULL;
         if (track->track_type == TRACK_TYPE_SSA)
             track->style_format = strdup(ssa_style_format);
         else
@@ -685,17 +1138,14 @@ static int process_style(ASS_Track *track, char *str)
             return -1;
     }
 
-    q = format = strdup(track->style_format);
-    if (!q)
+    if (!compile_style_format(track))
         return -1;
 
     ass_msg(track->library, MSGL_V, "[%p] Style: %s", track, str);
 
     sid = ass_alloc_style(track);
-    if (sid < 0) {
-        free(format);
+    if (sid < 0)
         return -1;
-    }
 
     style = track->styles + sid;
     target = style;
@@ -705,55 +1155,58 @@ static int process_style(ASS_Track *track, char *str)
     style->ScaleY = 100.;
 
     int32_t ssa_alpha = 0;
+    const uint8_t *fields = track->parser_priv->style_field_ids;
+    int n_fields = track->parser_priv->n_style_fields;
 
-    while (1) {
-        NEXTNAME(q, tname);
+    for (int fi = 0; fi < n_fields; fi++) {
         NEXTVAL(p, token);
-
-        PARSE_START
-            STARREDSTRVAL(Name)
-                if (!target->Name)
-                    goto fail;
-            STRVAL(FontName)
-            COLORVAL(PrimaryColour)
-            COLORVAL(SecondaryColour)
-            COLORVAL(OutlineColour) // TertiaryColor
-            COLORVAL(BackColour)
-                // SSA uses BackColour for both outline and shadow
-                // this will destroy SSA's TertiaryColour, but i'm not going to use it anyway
-                if (track->track_type == TRACK_TYPE_SSA)
-                    target->OutlineColour = target->BackColour;
-            } else if (ass_strcasecmp(tname, "AlphaLevel") == 0) {
-                ssa_alpha = parse_int_header(token);
-            FPVAL(FontSize)
-            INTVAL(Bold)
-            INTVAL(Italic)
-            INTVAL(Underline)
-            INTVAL(StrikeOut)
-            FPVAL(Spacing)
-            FPVAL(Angle)
-            INTVAL(BorderStyle)
-            INTVAL(Alignment)
-                if (track->track_type == TRACK_TYPE_ASS)
-                    target->Alignment = numpad2align(target->Alignment);
-                // VSFilter compatibility
-                else if (target->Alignment == 8)
-                    target->Alignment = 3;
-                else if (target->Alignment == 4)
-                    target->Alignment = 11;
-            INTVAL(MarginL)
-            INTVAL(MarginR)
-            INTVAL(MarginV)
-            INTVAL(Encoding)
-            FPVAL(ScaleX)
-            FPVAL(ScaleY)
-            FPVAL(Outline)
-            FPVAL(Shadow)
-        PARSE_END
+        switch (fields[fi]) {
+        case SF_NAME:
+            while (*token == '*') ++token;
+            if (!dup_token_str(token, &target->Name))
+                goto fail;
+            break;
+        case SF_FONTNAME: dup_token_str(token, &target->FontName); break;
+        case SF_PRIMARY: target->PrimaryColour = parse_color_header(token); break;
+        case SF_SECONDARY: target->SecondaryColour = parse_color_header(token); break;
+        case SF_OUTLINE_COL: target->OutlineColour = parse_color_header(token); break;
+        case SF_BACK:
+            target->BackColour = parse_color_header(token);
+            // SSA uses BackColour for both outline and shadow
+            // this will destroy SSA's TertiaryColour, but i'm not going to use it anyway
+            if (track->track_type == TRACK_TYPE_SSA)
+                target->OutlineColour = target->BackColour;
+            break;
+        case SF_ALPHALEVEL: ssa_alpha = parse_int_header(token); break;
+        case SF_FONTSIZE: target->FontSize = ass_atof(token); break;
+        case SF_BOLD: target->Bold = parse_int_header(token); break;
+        case SF_ITALIC: target->Italic = parse_int_header(token); break;
+        case SF_UNDERLINE: target->Underline = parse_int_header(token); break;
+        case SF_STRIKEOUT: target->StrikeOut = parse_int_header(token); break;
+        case SF_SPACING: target->Spacing = ass_atof(token); break;
+        case SF_ANGLE: target->Angle = ass_atof(token); break;
+        case SF_BORDERSTYLE: target->BorderStyle = parse_int_header(token); break;
+        case SF_ALIGNMENT:
+            target->Alignment = parse_int_header(token);
+            if (track->track_type == TRACK_TYPE_ASS)
+                target->Alignment = numpad2align(target->Alignment);
+            // VSFilter compatibility
+            else if (target->Alignment == 8)
+                target->Alignment = 3;
+            else if (target->Alignment == 4)
+                target->Alignment = 11;
+            break;
+        case SF_MARGINL: target->MarginL = parse_int_header(token); break;
+        case SF_MARGINR: target->MarginR = parse_int_header(token); break;
+        case SF_MARGINV: target->MarginV = parse_int_header(token); break;
+        case SF_ENCODING: target->Encoding = parse_int_header(token); break;
+        case SF_SCALEX: target->ScaleX = ass_atof(token); break;
+        case SF_SCALEY: target->ScaleY = ass_atof(token); break;
+        case SF_OUTLINE: target->Outline = ass_atof(token); break;
+        case SF_SHADOW: target->Shadow = ass_atof(token); break;
+        default: break;
+        }
     }
-
-    free(format);
-    format = NULL;
 
     // VSF compat: always set BackColour Alpha to 0x80 in SSA
     if (track->track_type == TRACK_TYPE_SSA)
@@ -781,7 +1234,6 @@ static int process_style(ASS_Track *track, char *str)
     return 0;
 
 fail:
-    free(format);
     ass_free_style(track, sid);
     track->n_styles--;
     return -1;
@@ -854,6 +1306,7 @@ static int process_styles_line(ASS_Track *track, char *str)
     if (!strncmp(str, "Format:", 7)) {
         char *p = str + 7;
         skip_spaces(&p);
+        track->parser_priv->compiled_style_format_ptr = NULL;
         free(track->style_format);
         track->style_format = strdup(p);
         if (!track->style_format)
@@ -1015,6 +1468,7 @@ static int process_info_line(ASS_Track *track, char *str)
 static void event_format_fallback(ASS_Track *track)
 {
     track->parser_priv->state = PST_EVENTS;
+    track->parser_priv->compiled_event_format_ptr = NULL;
     if (track->track_type == TRACK_TYPE_SSA)
         track->event_format = strdup(ssa_event_format);
     else
@@ -1084,6 +1538,7 @@ static int process_events_line(ASS_Track *track, char *str)
     if (!strncmp(str, "Format:", 7)) {
         char *p = str + 7;
         skip_spaces(&p);
+        track->parser_priv->compiled_event_format_ptr = NULL;
         free(track->event_format);
         track->event_format = strdup(p);
         if (!track->event_format)
@@ -1165,95 +1620,124 @@ static void reset_embedded_font_parsing(ASS_ParserPriv *parser_priv)
     parser_priv->fontdata_used = 0;
 }
 
+static void free_font_buf_cb(void *opaque)
+{
+    free(opaque);
+}
+
 static int decode_font(ASS_Track *track)
 {
-    unsigned char *p;
-    unsigned char *q;
-    size_t i;
-    size_t size;                   // original size
-    size_t dsize;                  // decoded size
-    unsigned char *buf = 0;
+    size_t size = track->parser_priv->fontdata_used;
 
-    ass_msg(track->library, MSGL_V, "Font: %zu bytes encoded data",
-            track->parser_priv->fontdata_used);
-    size = track->parser_priv->fontdata_used;
-    if (size % 4 == 1) {
-        ass_msg(track->library, MSGL_ERR, "Bad encoded data size");
-        goto error_decode_font;
+    ass_msg(track->library, MSGL_V, "Font: %zu bytes encoded data", size);
+    if (!track->library->extract_fonts || size % 4 == 1) {
+        if (size % 4 == 1)
+            ass_msg(track->library, MSGL_ERR, "Bad encoded data size");
+        reset_embedded_font_parsing(track->parser_priv);
+        return 0;
     }
-    buf = malloc(size / 4 * 3 + FFMAX(size % 4, 1) - 1);
-    if (!buf)
-        goto error_decode_font;
-    q = buf;
-    for (i = 0, p = (unsigned char *) track->parser_priv->fontdata;
-         i < size / 4; i++, p += 4) {
-        q = decode_chars(p, q, 4);
+
+    // Decode in-place: 4 encoded bytes -> 3 decoded bytes, so q <= p always holds.
+    unsigned char *buf = (unsigned char *) track->parser_priv->fontdata;
+    if (!buf && size > 0) {
+        reset_embedded_font_parsing(track->parser_priv);
+        return 0;
     }
-    if (size % 4 == 2) {
+    unsigned char *p = buf;
+    unsigned char *q = buf;
+    size_t quads = size >> 2;
+    for (size_t i = 0; i < quads; i++, p += 4, q += 3) {
+        uint32_t v = ((uint32_t) ((p[0] - 33u) & 63u) << 18) |
+                     ((uint32_t) ((p[1] - 33u) & 63u) << 12) |
+                     ((uint32_t) ((p[2] - 33u) & 63u) <<  6) |
+                     ((uint32_t) ((p[3] - 33u) & 63u));
+        q[0] = (unsigned char) (v >> 16);
+        q[1] = (unsigned char) (v >> 8);
+        q[2] = (unsigned char) v;
+    }
+    if ((size & 3) == 2) {
         q = decode_chars(p, q, 2);
-    } else if (size % 4 == 3) {
+    } else if ((size & 3) == 3) {
         q = decode_chars(p, q, 3);
     }
-    dsize = q - buf;
+    size_t dsize = (size_t) (q - buf);
     assert(dsize == size / 4 * 3 + FFMAX(size % 4, 1) - 1);
 
-    if (track->library->extract_fonts) {
-        ass_add_font(track->library, track->parser_priv->fontname,
-                     (char *) buf, dsize);
+    if (dsize > 0 && dsize <= (size_t) INT_MAX) {
+        // Zero-copy handoff of decoded buffer to library font store.
+        char *handoff = track->parser_priv->fontdata;
+        track->parser_priv->fontdata = NULL;
+        track->parser_priv->fontdata_size = 0;
+        track->parser_priv->fontdata_used = 0;
+        ass_add_font_ref(track->library, track->parser_priv->fontname,
+                         handoff, dsize, free_font_buf_cb, handoff);
     }
 
-error_decode_font:
-    free(buf);
     reset_embedded_font_parsing(track->parser_priv);
     return 0;
 }
 
-static int process_fonts_line(ASS_Track *track, char *str)
+static int process_fonts_line_len(ASS_Track *track, const char *str, size_t len)
 {
-    size_t len;
-
-    if (!strncmp(str, "fontname:", 9)) {
-        char *p = str + 9;
-        skip_spaces(&p);
-        if (track->parser_priv->fontname) {
+    if (len >= 9 && !memcmp(str, "fontname:", 9)) {
+        const char *p = str + 9;
+        const char *end = str + len;
+        while (p < end && (*p == ' ' || *p == '\t'))
+            p++;
+        if (track->parser_priv->fontname)
             decode_font(track);
-        }
-        track->parser_priv->fontname = strdup(p);
-        if (!track->parser_priv->fontname)
+        if (!track->library->extract_fonts)
+            return 0;
+        size_t nlen = (size_t) (end - p);
+        char *fn = malloc(nlen + 1);
+        if (!fn)
             return -1;
-        ass_msg(track->library, MSGL_V, "Fontname: %s",
-                track->parser_priv->fontname);
+        if (nlen)
+            memcpy(fn, p, nlen);
+        fn[nlen] = '\0';
+        track->parser_priv->fontname = fn;
+        ass_msg(track->library, MSGL_V, "Fontname: %s", fn);
         return 0;
     }
 
+    if (!track->library->extract_fonts)
+        return 0;
+
     if (!track->parser_priv->fontname) {
-        ass_msg(track->library, MSGL_V, "Not understood: '%s'", str);
+        ass_msg(track->library, MSGL_V, "Not understood: '%.*s'", (int) len, str);
         return 1;
     }
 
-    len = strlen(str);
     if (track->parser_priv->fontdata_used >=
-        SIZE_MAX - FFMAX(len, 100 * 1024)) {
+        SIZE_MAX - FFMAX(len, (size_t) 100 * 1024)) {
         goto mem_fail;
     } else if (track->parser_priv->fontdata_used + len >
                track->parser_priv->fontdata_size) {
-        size_t new_size =
-                track->parser_priv->fontdata_size + FFMAX(len, 100 * 1024);
+        size_t need = track->parser_priv->fontdata_used + len;
+        size_t doubled = track->parser_priv->fontdata_size <= SIZE_MAX / 2
+                             ? track->parser_priv->fontdata_size * 2
+                             : SIZE_MAX;
+        size_t new_size = FFMAX(FFMAX(need, doubled), (size_t) 128 * 1024);
         if (!ASS_REALLOC_ARRAY(track->parser_priv->fontdata, new_size))
             goto mem_fail;
         track->parser_priv->fontdata_size = new_size;
     }
     if (!track->parser_priv->fontdata)
         return 0;
-    memcpy(track->parser_priv->fontdata + track->parser_priv->fontdata_used,
-           str, len);
+    if (len)
+        memcpy(track->parser_priv->fontdata + track->parser_priv->fontdata_used,
+               str, len);
     track->parser_priv->fontdata_used += len;
-
     return 0;
 
 mem_fail:
     reset_embedded_font_parsing(track->parser_priv);
     return -1;
+}
+
+static int process_fonts_line(ASS_Track *track, char *str)
+{
+    return process_fonts_line_len(track, str, strlen(str));
 }
 
 /**
@@ -1264,36 +1748,133 @@ mem_fail:
 static int process_line(ASS_Track *track, char *str)
 {
     skip_spaces(&str);
-    if (!ass_strncasecmp(str, "[Script Info]", 13)) {
-        track->parser_priv->state = PST_INFO;
-    } else if (!ass_strncasecmp(str, "[V4 Styles]", 11)) {
-        track->parser_priv->state = PST_STYLES;
-        track->track_type = TRACK_TYPE_SSA;
-    } else if (!ass_strncasecmp(str, "[V4+ Styles]", 12)) {
-        track->parser_priv->state = PST_STYLES;
-        track->track_type = TRACK_TYPE_ASS;
-    } else if (!ass_strncasecmp(str, "[Events]", 8)) {
-        track->parser_priv->state = PST_EVENTS;
-    } else if (!ass_strncasecmp(str, "[Fonts]", 7)) {
-        track->parser_priv->state = PST_FONTS;
-    } else {
-        switch (track->parser_priv->state) {
-        case PST_INFO:
-            process_info_line(track, str);
-            break;
-        case PST_STYLES:
-            process_styles_line(track, str);
-            break;
-        case PST_EVENTS:
-            process_events_line(track, str);
-            break;
-        case PST_FONTS:
-            process_fonts_line(track, str);
-            break;
-        default:
-            break;
+    if (*str == '[') {
+        if (!ass_strncasecmp(str, "[Script Info]", 13)) {
+            track->parser_priv->state = PST_INFO;
+            return 0;
+        } else if (!ass_strncasecmp(str, "[V4 Styles]", 11)) {
+            track->parser_priv->state = PST_STYLES;
+            track->track_type = TRACK_TYPE_SSA;
+            return 0;
+        } else if (!ass_strncasecmp(str, "[V4+ Styles]", 12)) {
+            track->parser_priv->state = PST_STYLES;
+            track->track_type = TRACK_TYPE_ASS;
+            return 0;
+        } else if (!ass_strncasecmp(str, "[Events]", 8)) {
+            track->parser_priv->state = PST_EVENTS;
+            return 0;
+        } else if (!ass_strncasecmp(str, "[Fonts]", 7)) {
+            track->parser_priv->state = PST_FONTS;
+            return 0;
         }
     }
+    switch (track->parser_priv->state) {
+    case PST_INFO:
+        process_info_line(track, str);
+        break;
+    case PST_STYLES:
+        process_styles_line(track, str);
+        break;
+    case PST_EVENTS:
+        process_events_line(track, str);
+        break;
+    case PST_FONTS:
+        process_fonts_line(track, str);
+        break;
+    default:
+        break;
+    }
+    return 0;
+}
+
+static inline const char *find_line_end_bounded(const char *p, const char *end)
+{
+#ifdef __wasm_simd128__
+    const v128_t v_nl = wasm_i8x16_splat('\n');
+    const v128_t v_cr = wasm_i8x16_splat('\r');
+    const v128_t v_z  = wasm_i8x16_splat('\0');
+    while (p + 16 <= end) {
+        v128_t v = wasm_v128_load(p);
+        v128_t m = wasm_v128_or(wasm_v128_or(wasm_i8x16_eq(v, v_nl),
+                                             wasm_i8x16_eq(v, v_cr)),
+                                wasm_i8x16_eq(v, v_z));
+        int mask = wasm_i8x16_bitmask(m);
+        if (mask)
+            return p + __builtin_ctz((unsigned) mask);
+        p += 16;
+    }
+#endif
+    while (p < end && *p != '\0' && *p != '\r' && *p != '\n')
+        ++p;
+    return p;
+}
+
+static int process_text_const(ASS_Track *track, const char *buf, size_t bufsize)
+{
+    const char *p = buf;
+    const char *end = buf + bufsize;
+    char stack_line[1024];
+    char *heap_line = NULL;
+    size_t heap_cap = 0;
+
+    while (p < end) {
+        while (p < end) {
+            if (*p == '\r' || *p == '\n')
+                ++p;
+            else if (end - p >= 3 && p[0] == '\xef' && p[1] == '\xbb' && p[2] == '\xbf')
+                p += 3;
+            else
+                break;
+        }
+        if (p >= end || *p == '\0')
+            break;
+
+        const char *q = find_line_end_bounded(p, end);
+        size_t len = (size_t) (q - p);
+        if (len == 0)
+            break;
+
+        const char *s = p;
+        while (s < q && (*s == ' ' || *s == '\t'))
+            s++;
+        size_t slen = (size_t) (q - s);
+
+        if (track->parser_priv->state == PST_FONTS && (slen == 0 || *s != '[')) {
+            if (track->library->extract_fonts)
+                process_fonts_line_len(track, s, slen);
+        } else if (track->parser_priv->state == PST_EVENTS &&
+                   slen >= 8 && !memcmp(s, "Comment:", 8)) {
+            // Skip comments with zero copy
+        } else {
+            char *line;
+            if (slen < sizeof(stack_line)) {
+                line = stack_line;
+            } else {
+                if (slen + 1 > heap_cap) {
+                    size_t doubled = heap_cap <= SIZE_MAX / 2 ? heap_cap * 2 : SIZE_MAX;
+                    size_t ncap = FFMAX(slen + 1, doubled);
+                    char *nb = realloc(heap_line, ncap);
+                    if (!nb)
+                        break;
+                    heap_line = nb;
+                    heap_cap = ncap;
+                }
+                line = heap_line;
+            }
+            if (slen)
+                memcpy(line, s, slen);
+            line[slen] = '\0';
+            process_line(track, line);
+        }
+
+        if (q >= end || *q == '\0')
+            break;
+        p = q + 1;
+    }
+    free(heap_line);
+    // there is no explicit end-of-font marker in ssa/ass
+    if (track->parser_priv->fontname)
+        decode_font(track);
     return 0;
 }
 
@@ -1335,16 +1916,11 @@ static int process_text(ASS_Track *track, char *str)
 */
 void ass_process_data(ASS_Track *track, const char *data, int size)
 {
-    char *str = malloc(size + 1);
-    if (!str)
+    if (!data || size <= 0)
         return;
 
-    memcpy(str, data, size);
-    str[size] = '\0';
-
-    ass_msg(track->library, MSGL_V, "Event: %s", str);
-    process_text(track, str);
-    free(str);
+    ass_msg(track->library, MSGL_V, "Event: %.*s", size, data);
+    process_text_const(track, data, (size_t) size);
 }
 
 /**
@@ -1368,10 +1944,16 @@ void ass_process_codec_private(ASS_Track *track, const char *data, int size)
 
 static int check_duplicate_event(ASS_Track *track, int ReadOrder)
 {
-    if (track->parser_priv->read_order_bitmap)
-        return test_and_set_read_order_bit(track, ReadOrder) > 0;
-    // ignoring last event, it is the one we are comparing with
-    for (int i = 0; i < track->n_events - 1; i++)
+    ASS_ParserPriv *pp = track->parser_priv;
+    if (pp->read_order_indexed) {
+        int r = test_and_set_read_order_bit(track, ReadOrder);
+        if (r >= 0)
+            return r > 0;
+        // Allocation failure: drop the incomplete index so subsequent calls
+        // don't miss events inserted via the linear fallback.
+        reset_read_order_index(pp);
+    }
+    for (int i = 0; i < track->n_events; i++)
         if (track->events[i].ReadOrder == ReadOrder)
             return 1;
     return 0;
@@ -1379,7 +1961,11 @@ static int check_duplicate_event(ASS_Track *track, int ReadOrder)
 
 void ass_set_check_readorder(ASS_Track *track, int check_readorder)
 {
-    track->parser_priv->check_readorder = check_readorder == 1;
+    int enabled = check_readorder == 1;
+    if (track->parser_priv->check_readorder != enabled) {
+        track->parser_priv->check_readorder = enabled;
+        reset_read_order_index(track->parser_priv);
+    }
 }
 
 /**
@@ -1393,46 +1979,65 @@ void ass_set_check_readorder(ASS_Track *track, int check_readorder)
 void ass_process_chunk(ASS_Track *track, const char *data, int size,
                        long long timecode, long long duration)
 {
+    char stack_buf[1024];
     char *str = NULL;
     int eid;
     char *p;
     char *token;
     ASS_Event *event;
-    int check_readorder = track->parser_priv->check_readorder;
+    ASS_ParserPriv *pp = track->parser_priv;
+    int check_readorder = pp->check_readorder;
 
-    if (check_readorder && !track->parser_priv->read_order_bitmap) {
+    if (check_readorder && !pp->read_order_indexed) {
+        bool ok = true;
         for (int i = 0; i < track->n_events; i++) {
-            if (test_and_set_read_order_bit(track, track->events[i].ReadOrder) < 0)
+            if (test_and_set_read_order_bit(track, track->events[i].ReadOrder) < 0) {
+                ok = false;
                 break;
+            }
         }
+        if (ok)
+            pp->read_order_indexed = true;
+        else
+            reset_read_order_index(pp);
     }
 
     if (!track->event_format) {
         ass_msg(track->library, MSGL_WARN, "Event format header missing");
-        goto cleanup;
+        return;
     }
 
-    str = malloc(size + 1);
+    if (!data || size <= 0)
+        return;
+
+    // Copy small chunks onto the stack, parse ReadOrder and reject duplicates
+    // before allocating an event slot or invalidating event block summaries.
+    str = ((size_t) size < sizeof(stack_buf)) ? stack_buf : malloc((size_t) size + 1);
     if (!str)
-        goto cleanup;
-    memcpy(str, data, size);
+        return;
+    memcpy(str, data, (size_t) size);
     str[size] = '\0';
     ass_msg(track->library, MSGL_V, "Event at %" PRId64 ", +%" PRId64 ": %s",
            (int64_t) timecode, (int64_t) duration, str);
 
-    eid = ass_alloc_event(track);
-    if (eid < 0)
-        goto cleanup;
-    event = track->events + eid;
-
     p = str;
+    token = next_token(&p, false);
+    if (!token)
+        goto cleanup;
+    int read_order = atoi(token);
+    if (check_readorder && check_duplicate_event(track, read_order))
+        goto cleanup;
+
+    eid = ass_alloc_event(track);
+    if (eid < 0) {
+        if (check_readorder && pp->read_order_indexed)
+            clear_read_order_bit(track, read_order);
+        goto cleanup;
+    }
+    event = track->events + eid;
+    event->ReadOrder = read_order;
 
     do {
-        NEXTVAL(p, token);
-        event->ReadOrder = atoi(token);
-        if (check_readorder && check_duplicate_event(track, event->ReadOrder))
-            break;
-
         NEXTVAL(p, token);
         event->Layer = parse_int_header(token);
 
@@ -1443,14 +2048,14 @@ void ass_process_chunk(ASS_Track *track, const char *data, int size,
         event->Duration = duration;
         update_prune_ts(track, event->Start + event->Duration);
         goto cleanup;
-//              dump_events(tid);
     } while (0);
-    // some error
+    // some error (ass_free_event clears the ReadOrder entry if indexed)
     ass_free_event(track, eid);
     track->n_events--;
 
 cleanup:
-    free(str);
+    if (str != stack_buf)
+        free(str);
 }
 
 /**
@@ -1459,22 +2064,33 @@ cleanup:
 */
 void ass_flush_events(ASS_Track *track)
 {
+    ASS_ParserPriv *pp = track->parser_priv;
+    if (pp)
+        reset_read_order_index(pp);
     if (track->events) {
         int eid;
         for (eid = 0; eid < track->n_events; eid++)
             ass_free_event(track, eid);
         track->n_events = 0;
+        if (ass_events_are_managed(track)) {
+            track->events = pp->events_alloc_base;
+            track->max_events = pp->events_alloc_cap;
+            pp->events_head_offset = 0;
+        }
     }
-    free(track->parser_priv->read_order_bitmap);
-    track->parser_priv->read_order_bitmap = NULL;
-    track->parser_priv->read_order_elems = 0;
+    if (pp)
+        pp->event_blocks_valid = 0;
 }
 
 void ass_track_events_modified(ASS_Track *track, int first_eid)
 {
     ASS_ParserPriv *parser_priv = track->parser_priv;
-    if (parser_priv && first_eid < parser_priv->event_blocks_valid)
-        parser_priv->event_blocks_valid = FFMAX(first_eid, 0);
+    if (!parser_priv)
+        return;
+    int head = ass_events_head_offset(track);
+    int abs_eid = head + FFMAX(first_eid, 0);
+    if (abs_eid < parser_priv->event_blocks_valid)
+        parser_priv->event_blocks_valid = abs_eid;
 }
 
 void ass_track_reset_layout_state(ASS_Track *track)
@@ -1572,17 +2188,26 @@ int ass_track_splice_events(ASS_Track *track, int first_eid, int n_remove,
         goto fail;
     int new_n = n_kept + n_added;
     if (new_n > track->max_events) {
-        int new_max = FFMIN(FFMAX(new_n, track->max_events * 2 + 1), INT_MAX / 2);
-        if (!ASS_REALLOC_ARRAY(track->events, new_max))
-            goto fail;
-        track->max_events = new_max;
+        compact_events_to_base(track);
+        if (new_n > track->max_events) {
+            int new_max = FFMIN(FFMAX(new_n, track->max_events * 2 + 1), INT_MAX / 2);
+            if (!ASS_REALLOC_ARRAY(track->events, new_max))
+                goto fail;
+            track->max_events = new_max;
+            track->parser_priv->events_alloc_base = track->events;
+            track->parser_priv->events_alloc_cap = new_max;
+            track->parser_priv->events_head_offset = 0;
+        }
     }
+
+    // the duplicate check index no longer matches; ass_process_chunk rebuilds it
+    reset_read_order_index(track->parser_priv);
 
     // ass_free_event also marks the event index from first_eid on as changed
     for (int i = first_eid; i < first_eid + n_remove; i++)
         ass_free_event(track, i);
     int n_tail = track->n_events - first_eid - n_remove;
-    if (n_added != n_remove)
+    if (n_added != n_remove && n_tail > 0)
         memmove(track->events + first_eid + n_added,
                 track->events + first_eid + n_remove,
                 (size_t) n_tail * sizeof(*track->events));
@@ -1591,6 +2216,9 @@ int ass_track_splice_events(ASS_Track *track, int first_eid, int n_remove,
                (size_t) n_added * sizeof(*track->events));
     track->n_events = new_n;
 
+    if (new_n == 0)
+        compact_events_to_base(track);
+
     // number events like parse_memory: external subs have no ReadOrder field;
     // later events keep theirs unless their ids moved
     int renumber_end = n_added != n_remove ? new_n : first_eid + n_added;
@@ -1598,10 +2226,6 @@ int ass_track_splice_events(ASS_Track *track, int first_eid, int n_remove,
         track->events[i].ReadOrder = i;
     for (int i = first_eid; i < first_eid + n_added; i++)
         update_prune_ts(track, track->events[i].Start + track->events[i].Duration);
-    // the duplicate check bitmap no longer matches; ass_process_chunk rebuilds it
-    free(track->parser_priv->read_order_bitmap);
-    track->parser_priv->read_order_bitmap = NULL;
-    track->parser_priv->read_order_elems = 0;
 
     ass_track_events_modified(track, first_eid);
     ass_track_reset_layout_state(track);
@@ -1626,25 +2250,212 @@ void ass_configure_prune(ASS_Track *track, long long delay)
     track->parser_priv->prune_delay = delay;
 }
 
+static inline void free_event_fields_only(ASS_Event *event)
+{
+    free(event->Name);
+    free(event->Effect);
+    free(event->Text);
+    free(event->render_priv);
+}
+
+static void recompute_head_block(ASS_Track *track)
+{
+    ASS_ParserPriv *pp = track->parser_priv;
+    int head = pp->events_head_offset;
+    int hb = head >> EVENT_BLOCK_SHIFT;
+    int hlast = FFMIN((hb + 1) << EVENT_BLOCK_SHIFT, head + track->n_events);
+    ASS_Event *base = pp->events_alloc_base;
+    long long ms = LLONG_MAX, me = LLONG_MIN, mine = LLONG_MAX;
+    for (int i = head; i < hlast; i++) {
+        long long e = base[i].Start + base[i].Duration;
+        ms = FFMIN(ms, base[i].Start);
+        me = FFMAX(me, e);
+        mine = FFMIN(mine, e);
+    }
+    pp->event_block_start[hb] = ms;
+    pp->event_block_end[hb] = me;
+    pp->event_block_min_end[hb] = mine;
+}
+
 void ass_prune_events(ASS_Track *track, long long deadline)
 {
-    if (deadline <= track->parser_priv->prune_next_ts)
+    ASS_ParserPriv *pp = track->parser_priv;
+    if (deadline <= pp->prune_next_ts)
         return;
 
-    track->parser_priv->prune_deferred = 0;
-    const bool check_readorder = track->parser_priv->check_readorder;
+    pp->prune_deferred = 0;
+    const bool check_readorder = pp->check_readorder && pp->read_order_indexed;
     const int old_n_events = track->n_events;
+    if (old_n_events <= 0) {
+        pp->prune_next_ts = LLONG_MAX;
+        return;
+    }
+
+    ASS_Event *events = track->events;
+    bool can_prefix_shift = ass_events_are_managed(track);
+
+    // Block-accelerated path for large tracks (>= 256 events)
+    if (old_n_events >= 256 && ass_update_event_blocks(track)) {
+        int head = can_prefix_shift ? pp->events_head_offset : 0;
+        int abs_end = head + old_n_events;
+        int b0 = head >> EVENT_BLOCK_SHIFT;
+        int n_blocks = (abs_end + EVENT_BLOCK_SIZE - 1) >> EVENT_BLOCK_SHIFT;
+        ASS_Event *base = head ? pp->events_alloc_base : events;
+
+        int b = b0;
+        int abs_k = head;
+
+        // 1. Skip & free completely expired leading blocks
+        while (b < n_blocks && pp->event_block_end[b] < deadline) {
+            int last = FFMIN((b + 1) << EVENT_BLOCK_SHIFT, abs_end);
+            for (; abs_k < last; abs_k++) {
+                if (check_readorder)
+                    clear_read_order_bit(track, base[abs_k].ReadOrder);
+                free_event_fields_only(base + abs_k);
+            }
+            b++;
+        }
+
+        // 2. Free any leading expired events in the first mixed block
+        if (b < n_blocks && pp->event_block_min_end[b] < deadline) {
+            int last = FFMIN((b + 1) << EVENT_BLOCK_SHIFT, abs_end);
+            while (abs_k < last && base[abs_k].Start + base[abs_k].Duration < deadline) {
+                if (check_readorder)
+                    clear_read_order_bit(track, base[abs_k].ReadOrder);
+                free_event_fields_only(base + abs_k);
+                abs_k++;
+            }
+        }
+
+        int prefix_drop = abs_k - head;
+
+        // 3. Check if any out-of-order expired event exists after abs_k
+        long long next_ts = LLONG_MAX;
+        int first_hole_abs = -1;
+        if (abs_k < abs_end) {
+            int cur_block_end = FFMIN((b + 1) << EVENT_BLOCK_SHIFT, abs_end);
+            for (int i = abs_k; i < cur_block_end; i++) {
+                long long ts = base[i].Start + base[i].Duration;
+                if (ts < deadline) {
+                    first_hole_abs = i;
+                    break;
+                }
+                if (ts < next_ts)
+                    next_ts = ts;
+            }
+            if (first_hole_abs < 0) {
+                for (int br = b + 1; br < n_blocks; br++) {
+                    long long m = pp->event_block_min_end[br];
+                    if (m < deadline) {
+                        first_hole_abs = br << EVENT_BLOCK_SHIFT;
+                        break;
+                    }
+                    if (m < next_ts)
+                        next_ts = m;
+                }
+            }
+        }
+
+        // 4a. Pure prefix drop (99.9% of chronological/streaming tracks)
+        if (first_hole_abs < 0) {
+            pp->prune_next_ts = next_ts;
+            if (prefix_drop > 0) {
+                if (can_prefix_shift) {
+                    track->events += prefix_drop;
+                    track->n_events -= prefix_drop;
+                    track->max_events -= prefix_drop;
+                    pp->events_head_offset += prefix_drop;
+                    if (track->n_events == 0 ||
+                        pp->events_head_offset >= pp->events_alloc_cap / 2) {
+                        compact_events_to_base(track);
+                    } else if (pp->events_head_offset & (EVENT_BLOCK_SIZE - 1)) {
+                        // Recompute only the single partial head block; all other blocks stay valid.
+                        recompute_head_block(track);
+                    }
+                } else {
+                    int rem = old_n_events - prefix_drop;
+                    if (rem > 0)
+                        memmove(events, events + prefix_drop, (size_t) rem * sizeof(*events));
+                    track->n_events = rem;
+                    pp->event_blocks_valid = 0;
+                }
+            }
+            return;
+        }
+
+        // 4b. Out-of-order expired event at first_hole_abs
+        int k_start;
+        int n_kept;
+        int rem_n;
+        int mod_rel;
+        if (can_prefix_shift) {
+            if (prefix_drop > 0) {
+                track->events += prefix_drop;
+                track->n_events -= prefix_drop;
+                track->max_events -= prefix_drop;
+                pp->events_head_offset += prefix_drop;
+                events = track->events;
+                head = pp->events_head_offset;
+            }
+            k_start = first_hole_abs - head;
+            n_kept = k_start;
+            rem_n = track->n_events;
+            mod_rel = k_start;
+        } else {
+            // head == 0 for unmanaged external track->events buffers
+            k_start = first_hole_abs;
+            n_kept = first_hole_abs - prefix_drop;
+            if (prefix_drop > 0 && n_kept > 0)
+                memmove(events, events + prefix_drop, (size_t) n_kept * sizeof(*events));
+            rem_n = old_n_events;
+            mod_rel = prefix_drop > 0 ? 0 : first_hole_abs;
+        }
+
+        pp->prune_next_ts = next_ts;
+        for (int k = k_start; k < rem_n;) {
+            for (; k < rem_n && events[k].Start + events[k].Duration < deadline; k++) {
+                if (check_readorder)
+                    clear_read_order_bit(track, events[k].ReadOrder);
+                free_event_fields_only(events + k);
+            }
+            int move_from = k;
+            for (long long ts; k < rem_n && (ts = events[k].Start + events[k].Duration) >= deadline; k++)
+                update_prune_ts(track, ts);
+            if (move_from < k) {
+                int cnt = k - move_from;
+                if (n_kept != move_from)
+                    memmove(events + n_kept, events + move_from, (size_t) cnt * sizeof(*events));
+                n_kept += cnt;
+            }
+        }
+        track->n_events = n_kept;
+        if (can_prefix_shift &&
+            (track->n_events == 0 || pp->events_head_offset >= pp->events_alloc_cap / 2)) {
+            compact_events_to_base(track);
+        } else {
+            ass_track_events_modified(track, mod_rel);
+            if (can_prefix_shift && prefix_drop > 0 &&
+                (pp->events_head_offset & (EVENT_BLOCK_SIZE - 1)) &&
+                (pp->events_head_offset >> EVENT_BLOCK_SHIFT) <
+                    (pp->event_blocks_valid >> EVENT_BLOCK_SHIFT)) {
+                recompute_head_block(track);
+            }
+        }
+        return;
+    }
 
     int n_kept = 0;
-    ASS_Event *events = track->events;
+    int first_modified = old_n_events;
 
-    track->parser_priv->prune_next_ts = LLONG_MAX;
+    pp->prune_next_ts = LLONG_MAX;
     for (int k = 0; k < old_n_events;) {
         // discardable sequence
         for (; k < old_n_events && events[k].Start + events[k].Duration < deadline; k++) {
+            if (k < first_modified)
+                first_modified = k;
             if (check_readorder)
                 clear_read_order_bit(track, events[k].ReadOrder);
-            ass_free_event(track, k);
+            free_event_fields_only(events + k);
         }
 
         // to-be-kept sequence
@@ -1652,17 +2463,63 @@ void ass_prune_events(ASS_Track *track, long long deadline)
         for (long long ts; k < old_n_events && (ts = events[k].Start + events[k].Duration) >= deadline; k++)
             update_prune_ts(track, ts);
 
-        // Relocate kept events
+        // Relocate kept events (avoid no-op self-memmove!)
         if (move_from < k) {
             int cnt = k - move_from;
-            memmove(events + n_kept, events + move_from, cnt * sizeof(*track->events));
+            if (n_kept != move_from)
+                memmove(events + n_kept, events + move_from, (size_t) cnt * sizeof(*events));
             n_kept += cnt;
         }
     }
     track->n_events = n_kept;
+    if (track->n_events == 0 && can_prefix_shift && pp->events_head_offset > 0)
+        compact_events_to_base(track);
+    else if (first_modified < old_n_events)
+        ass_track_events_modified(track, first_modified);
 }
 
 #ifdef CONFIG_ICONV
+static bool is_valid_utf8_fast(const unsigned char *s, size_t len)
+{
+    size_t i = 0;
+    while (i < len) {
+        // Fast word-at-a-time ASCII skip (8 bytes per iteration)
+        while (i + 8 <= len) {
+            uint64_t w;
+            memcpy(&w, s + i, 8);
+            if (w & 0x8080808080808080ULL)
+                break;
+            i += 8;
+        }
+        while (i < len && s[i] < 0x80)
+            i++;
+        if (i >= len)
+            break;
+        unsigned char c = s[i];
+        if (c < 0xC2 || c > 0xF4)
+            return false;
+        if (c < 0xE0) {
+            if (i + 1 >= len || (s[i + 1] & 0xC0) != 0x80)
+                return false;
+            i += 2;
+        } else if (c < 0xF0) {
+            if (i + 2 >= len || (s[i + 1] & 0xC0) != 0x80 || (s[i + 2] & 0xC0) != 0x80)
+                return false;
+            if ((c == 0xE0 && s[i + 1] < 0xA0) || (c == 0xED && s[i + 1] >= 0xA0))
+                return false;
+            i += 3;
+        } else {
+            if (i + 3 >= len || (s[i + 1] & 0xC0) != 0x80 || (s[i + 2] & 0xC0) != 0x80 ||
+                (s[i + 3] & 0xC0) != 0x80)
+                return false;
+            if ((c == 0xF0 && s[i + 1] < 0x90) || (c == 0xF4 && s[i + 1] >= 0x90))
+                return false;
+            i += 4;
+        }
+    }
+    return true;
+}
+
 /** \brief recode buffer to utf-8
  * constraint: codepage != 0
  * \param data pointer to text buffer
@@ -1676,6 +2533,19 @@ static char *sub_recode(ASS_Library *library, char *data, size_t size,
     char *tocp = "UTF-8";
     char *outbuf = NULL;
     assert(codepage);
+
+    if (size < SIZE_MAX &&
+        (!ass_strcasecmp(codepage, "UTF-8") || !ass_strcasecmp(codepage, "UTF8"))) {
+        if (is_valid_utf8_fast((const unsigned char *) data, size)) {
+            outbuf = malloc(size + 1);
+            if (!outbuf)
+                return NULL;
+            if (size)
+                memcpy(outbuf, data, size);
+            outbuf[size] = '\0';
+            return outbuf;
+        }
+    }
 
     if ((icdsc = iconv_open(tocp, codepage)) != (iconv_t) (-1)) {
         ass_msg(library, MSGL_V, "Opened iconv descriptor");
@@ -1834,6 +2704,32 @@ static ASS_Track *parse_memory(ASS_Library *library, char *buf)
     return track;
 }
 
+static ASS_Track *parse_memory_const(ASS_Library *library, const char *buf, size_t bufsize)
+{
+    ASS_Track *track;
+    int i;
+
+    track = ass_new_track(library);
+    if (!track)
+        return NULL;
+
+    // process header
+    process_text_const(track, buf, bufsize);
+
+    // external SSA/ASS subs does not have ReadOrder field
+    for (i = 0; i < track->n_events; ++i)
+        track->events[i].ReadOrder = i;
+
+    if (track->track_type == TRACK_TYPE_UNKNOWN) {
+        ass_free_track(track);
+        return 0;
+    }
+
+    ass_process_force_style(track);
+
+    return track;
+}
+
 /**
  * \brief Read subtitles from memory.
  * \param library libass library object
@@ -1846,32 +2742,30 @@ ASS_Track *ass_read_memory(ASS_Library *library, char *buf,
                            size_t bufsize, const char *codepage)
 {
     ASS_Track *track;
-    int copied = 0;
 
     if (!buf)
         return 0;
 
 #ifdef CONFIG_ICONV
     if (codepage) {
-        buf = sub_recode(library, buf, bufsize, codepage);
-        if (!buf)
-            return 0;
-        else
-            copied = 1;
-    }
+        if (bufsize < SIZE_MAX &&
+            (!ass_strcasecmp(codepage, "UTF-8") || !ass_strcasecmp(codepage, "UTF8")) &&
+            is_valid_utf8_fast((const unsigned char *) buf, bufsize)) {
+            track = parse_memory_const(library, buf, bufsize);
+        } else {
+            char *recoded = sub_recode(library, buf, bufsize, codepage);
+            if (!recoded)
+                return 0;
+            track = parse_memory(library, recoded);
+            free(recoded);
+        }
+    } else
 #endif
-    if (!copied) {
+    {
         if (bufsize == SIZE_MAX)
             return 0;
-        char *newbuf = malloc(bufsize + 1);
-        if (!newbuf)
-            return 0;
-        memcpy(newbuf, buf, bufsize);
-        newbuf[bufsize] = '\0';
-        buf = newbuf;
+        track = parse_memory_const(library, buf, bufsize);
     }
-    track = parse_memory(library, buf);
-    free(buf);
     if (!track)
         return 0;
 
@@ -2037,6 +2931,7 @@ ASS_Track *ass_new_track(ASS_Library *library)
     track->parser_priv->check_readorder = 1;
     track->parser_priv->prune_delay = -1;
     track->parser_priv->prune_next_ts = LLONG_MAX;
+    track->parser_priv->last_style_sid = -1;
     return track;
 
 fail:

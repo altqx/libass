@@ -146,6 +146,10 @@ unsigned ass_utf8_get_char(char **str)
 {
     uint8_t *strp = (uint8_t *) * str;
     unsigned c = *strp++;
+    if (c < 0x80) {
+        *str = (char *) strp;
+        return c;
+    }
     unsigned mask = 0x80;
     int len = -1;
     while (c & mask) {
@@ -274,15 +278,17 @@ static inline uint32_t style_name_hash(const char *name, size_t len)
 
 void ass_style_hash_invalidate(ASS_Track *track)
 {
-    if (track && track->parser_priv)
+    if (track && track->parser_priv) {
         track->parser_priv->style_hash_built_n = -1;
+        track->parser_priv->last_style_sid = -1;
+    }
 }
 
 static bool style_hash_ensure(ASS_Track *track)
 {
     ASS_ParserPriv *pp = track->parser_priv;
     int n = track->n_styles;
-    if (!pp || n <= 16)
+    if (!pp || n <= 4)
         return false;
     if (pp->style_hash && pp->style_hash_built_n == n)
         return true;
@@ -370,13 +376,25 @@ int ass_lookup_style(ASS_Track *track, char *name)
     // VSFilter removes them as soon as it can
     while (*name == '*')
         ++name;
+    // Fast 1-entry MRU cache: last_style_sid is always set from a normalized
+    // name and invalidated on any style mutation, so exact match avoids
+    // strcasecmp + strlen + hash probe on repeated styles.
+    ASS_ParserPriv *pp = track->parser_priv;
+    if (pp && pp->last_style_sid >= 0 && pp->last_style_sid < track->n_styles) {
+        const char *cached = track->styles[pp->last_style_sid].Name;
+        if (cached && strcmp(cached, name) == 0)
+            return pp->last_style_sid;
+    }
     // VSFilter then normalizes the case of "Default"
     // (only in contexts where this function is called)
     if (ass_strcasecmp(name, "Default") == 0)
         name = "Default";
     i = ass_lookup_style_exact(track, name, strlen(name));
-    if (i >= 0)
+    if (i >= 0) {
+        if (pp)
+            pp->last_style_sid = i;
         return i;
+    }
     i = track->default_style;
     ass_msg(track->library, MSGL_WARN,
             "[%p]: Warning: no style named '%s' found, using '%s'",
