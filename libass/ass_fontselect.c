@@ -746,12 +746,21 @@ ass_font_provider_add_font(ASS_FontProvider *provider,
     info->priv  = data;
     info->provider = provider;
 
+#if FREETYPE_MAJOR > 2 || \
+    (FREETYPE_MAJOR == 2 && (FREETYPE_MINOR > 4 || (FREETYPE_MINOR == 4 && FREETYPE_PATCH >= 2)))
+#define ASS_HAVE_FT_REFERENCE_FACE 1
+#else
+#define ASS_HAVE_FT_REFERENCE_FACE 0
+#endif
+
     if (provider == selector->embedded_provider && data) {
+#if ASS_HAVE_FT_REFERENCE_FACE
         FontDataFT *ft = (FontDataFT *) data;
         if (ft->face && !FT_Reference_Face(ft->face)) {
             info->shared_face = ft->face;
             info->shared_metrics_set = false;
         }
+#endif
     }
 
     int font_idx = selector->n_font++;
@@ -1613,6 +1622,15 @@ bool ass_fontselect_get_shared_face(ASS_FontSelector *selector, int uid,
                                     FT_Face *out_face, struct hb_font_t **out_hb,
                                     uint8_t *out_arabic, bool *out_metrics_set)
 {
+#if !ASS_HAVE_FT_REFERENCE_FACE
+    (void) selector;
+    (void) uid;
+    (void) out_face;
+    (void) out_hb;
+    (void) out_arabic;
+    (void) out_metrics_set;
+    return false;
+#else
     if (!selector)
         return false;
     if (uid == 0) {
@@ -1642,12 +1660,21 @@ bool ass_fontselect_get_shared_face(ASS_FontSelector *selector, int uid,
     *out_arabic = info->shared_arabic;
     *out_metrics_set = info->shared_metrics_set;
     return true;
+#endif
 }
 
 void ass_fontselect_set_shared_face(ASS_FontSelector *selector, int uid,
                                     FT_Face face, struct hb_font_t *hb_font,
                                     uint8_t arabic)
 {
+#if !ASS_HAVE_FT_REFERENCE_FACE
+    (void) selector;
+    (void) uid;
+    (void) face;
+    (void) hb_font;
+    (void) arabic;
+    return;
+#else
     if (!selector || !face)
         return;
     if (uid == 0) {
@@ -1673,4 +1700,5 @@ void ass_fontselect_set_shared_face(ASS_FontSelector *selector, int uid,
         info->shared_hb_font = hb_font_reference(hb_font);
     info->shared_arabic = arabic;
     info->shared_metrics_set = true;
+#endif
 }
