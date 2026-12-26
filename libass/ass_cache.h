@@ -84,9 +84,9 @@ enum {
     FILTER_FILL_IN_BORDER = 0x10,
 };
 
-// the caller keeps ownership of the bitmaps array: ass_cache_get() never
-// frees it and copies it into the item key on a cache miss; individual
-// bitmaps in the array behave as documented in ass_cache_template.h
+// On calls to ass_cache_get(), bitmaps is a non-owning view; the array is
+// duplicated on insertion and its copy is freed when the entry is destroyed.
+// Individual bitmaps in the array behave as documented in ass_cache_template.h.
 typedef struct {
     FilterDesc filter;
     size_t bitmap_count;
