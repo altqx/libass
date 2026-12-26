@@ -1443,6 +1443,476 @@ static void test_core_perf_invariants(void)
     free(sbuf);
 }
 
+static void test_readorder_hybrid_set(void)
+{
+    const char *hdr =
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 640\nPlayResY: 360\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+        "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+        "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+        "MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Aileron,24,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
+        "0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
+
+    ASS_Track *t = ass_new_track(library);
+    ass_process_codec_private(t, hdr, (int) strlen(hdr));
+    ass_set_check_readorder(t, 1);
+
+    // 1. Sparse ReadOrder goes into hash set first, then bitmap grows past it
+    //    and migrates it; replaying the sparse ID must still be detected as duplicate!
+    const char *sparse_10k = "10000,0,Default,,0,0,0,,Sparse10k";
+    ass_process_chunk(t, sparse_10k, (int) strlen(sparse_10k), 1000, 1000);
+    CHECK(t->n_events == 1, "ro sparse insert: n=%d", t->n_events);
+    ass_process_chunk(t, sparse_10k, (int) strlen(sparse_10k), 1000, 1000);
+    CHECK(t->n_events == 1, "ro sparse immediate dup: n=%d", t->n_events);
+
+    char chunk[256];
+    for (int i = 0; i < 3000; i++) {
+        int n = snprintf(chunk, sizeof(chunk), "%d,0,Default,,0,0,0,,Seq %d", i, i);
+        ass_process_chunk(t, chunk, n, (long long) i * 100, 500);
+    }
+    // Trigger bitmap expansion past 10000 (n_events > 3000 => sparse_limit > 12000)
+    const char *id_11k = "11000,0,Default,,0,0,0,,Id11k";
+    ass_process_chunk(t, id_11k, (int) strlen(id_11k), 500000, 1000);
+    CHECK(t->n_events == 3002, "ro after bitmap growth: n=%d", t->n_events);
+    // Replay 10000 after migration to bitmap
+    ass_process_chunk(t, sparse_10k, (int) strlen(sparse_10k), 1000, 1000);
+    CHECK(t->n_events == 3002, "ro migrated 10000 dup missed: n=%d", t->n_events);
+
+    // 2. Negative and >= 80M ReadOrders + INT_MIN + duplicate replays
+    const int special_ids[] = { -1, -999999, INT_MIN, 80000000, 123456789, INT_MAX };
+    for (size_t i = 0; i < sizeof(special_ids) / sizeof(special_ids[0]); i++) {
+        int n = snprintf(chunk, sizeof(chunk), "%d,0,Default,,0,0,0,,Spec %zu",
+                         special_ids[i], i);
+        ass_process_chunk(t, chunk, n, 600000 + (long long) i * 100, 1000);
+    }
+    CHECK(t->n_events == 3008, "ro special ids insert: n=%d", t->n_events);
+    for (size_t i = 0; i < sizeof(special_ids) / sizeof(special_ids[0]); i++) {
+        int n = snprintf(chunk, sizeof(chunk), "%d,0,Default,,0,0,0,,Spec %zu",
+                         special_ids[i], i);
+        ass_process_chunk(t, chunk, n, 600000 + (long long) i * 100, 1000);
+    }
+    CHECK(t->n_events == 3008, "ro special ids dup replay: n=%d", t->n_events);
+
+    // 3. Malformed chunk must NOT poison the ReadOrder set
+    const char *bad_chunk = "77777777,0,Default";
+    ass_process_chunk(t, bad_chunk, (int) strlen(bad_chunk), 700000, 1000);
+    CHECK(t->n_events == 3008, "ro malformed chunk accepted: n=%d", t->n_events);
+    const char *good_same_ro = "77777777,0,Default,,0,0,0,,GoodAfterBad";
+    ass_process_chunk(t, good_same_ro, (int) strlen(good_same_ro), 700000, 1000);
+    CHECK(t->n_events == 3009, "ro good chunk after malformed rejected: n=%d", t->n_events);
+
+    // 4. Long chunk (> 1024 byte stack buffer)
+    char *long_chunk = xmalloc(2200);
+    int lp = snprintf(long_chunk, 2200, "90000001,0,Default,,0,0,0,,");
+    memset(long_chunk + lp, 'A', 1500);
+    long_chunk[lp + 1500] = '\0';
+    ass_process_chunk(t, long_chunk, lp + 1500, 800000, 1000);
+    CHECK(t->n_events == 3010 && (int) strlen(t->events[3009].Text) == 1500,
+          "ro long chunk: n=%d", t->n_events);
+    ass_process_chunk(t, long_chunk, lp + 1500, 800000, 1000);
+    CHECK(t->n_events == 3010, "ro long chunk dup: n=%d", t->n_events);
+    free(long_chunk);
+
+    // 5. Prune sparse/negative/migrated IDs and verify they can be re-inserted
+    ass_prune_events(t, 600300);
+    ass_process_chunk(t, sparse_10k, (int) strlen(sparse_10k), 900000, 1000);
+    int n_after_reinsert = t->n_events;
+    ass_process_chunk(t, sparse_10k, (int) strlen(sparse_10k), 900000, 1000);
+    CHECK(t->n_events == n_after_reinsert, "ro re-inserted 10000 dup check");
+
+    // 6. Repeated sparse insert + prune rounds (exercises tombstone reclamation)
+    for (int round = 0; round < 6; round++) {
+        for (int i = 0; i < 120; i++) {
+            int ro = -(1000 + round * 200 + i);
+            int n = snprintf(chunk, sizeof(chunk), "%d,0,Default,,0,0,0,,T%d", ro, i);
+            ass_process_chunk(t, chunk, n, 1000000 + round * 10000LL + i, 50);
+        }
+        ass_prune_events(t, 1000000 + round * 10000LL + 5000);
+    }
+
+    // 7. Flush resets index; toggling check_readorder rebuilds index cleanly
+    ass_flush_events(t);
+    CHECK(t->n_events == 0, "ro flush: n=%d", t->n_events);
+    ass_process_chunk(t, sparse_10k, (int) strlen(sparse_10k), 100, 500);
+    CHECK(t->n_events == 1, "ro re-add after flush");
+    ass_set_check_readorder(t, 0);
+    ass_process_chunk(t, sparse_10k, (int) strlen(sparse_10k), 100, 500);
+    CHECK(t->n_events == 2, "ro dup allowed when check=0");
+    ass_set_check_readorder(t, 1);
+    ass_process_chunk(t, sparse_10k, (int) strlen(sparse_10k), 100, 500);
+    CHECK(t->n_events == 2, "ro dup blocked after re-enabling check=1");
+
+    ass_free_track(t);
+}
+
+static void test_prune_events_prefix_and_holes(void)
+{
+    // Build a 512-event chronological track (>= 256 to exercise block-accelerated path)
+    size_t cap = 1 << 17, len = 0;
+    char *buf = xmalloc(cap);
+    len += snprintf(buf + len, cap - len,
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 640\nPlayResY: 360\n"
+        "ScaledBorderAndShadow: yes\n[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+        "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+        "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+        "MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Aileron,24,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
+        "0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\n[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n");
+    for (int i = 0; i < 512; i++) {
+        char ts[32], te[32];
+        format_time(ts, sizeof(ts), i * 1000LL);
+        format_time(te, sizeof(te), i * 1000LL + 800);
+        len += snprintf(buf + len, cap - len,
+                        "Dialogue: 0,%s,%s,Default,,0,0,0,,Line %d\n", ts, te, i);
+    }
+
+    // 1. Step-by-step prefix pruning across partial blocks, full blocks, compaction, and empty
+    ASS_Track *live = parse(buf, len);
+    ASS_Track *ref = parse(buf, len);
+    const int steps[] = { 10, 64, 70, 190, 300, 450, 512 };
+    for (size_t s = 0; s < sizeof(steps) / sizeof(steps[0]); s++) {
+        long long deadline = (long long) steps[s] * 1000LL;
+        ass_prune_events(live, deadline);
+        CHECK(live->n_events == 512 - steps[s],
+              "prefix prune step %zu: got %d, expected %d",
+              s, live->n_events, 512 - steps[s]);
+        if (live->n_events > 0) {
+            CHECK(live->events[0].Start == (long long) steps[s] * 1000LL,
+                  "prefix prune step %zu: first Start %lld", s, live->events[0].Start);
+            long long probe = live->events[0].Start + 200;
+            CHECK(render_hash(renderer, live, probe) == render_hash(renderer, ref, probe),
+                  "prefix prune step %zu: render parity at %lld", s, probe);
+        }
+    }
+    ass_free_track(live);
+
+    // 2. Interleaved single-event prefix prune + ass_alloc_event + splice + free with head_offset > 0
+    live = parse(buf, len);
+    ass_prune_events(live, 100000); // head_offset = 100
+    CHECK(live->n_events == 412, "shifted track n=%d", live->n_events);
+    for (int k = 0; k < 200; k++) {
+        int eid = ass_alloc_event(live);
+        CHECK(eid >= 0, "alloc on shifted track");
+        live->events[eid].Start = (512 + k) * 1000LL;
+        live->events[eid].Duration = 800;
+        live->events[eid].Text = xstrdup("Added");
+        ass_prune_events(live, (101 + k) * 1000LL);
+    }
+    const char *ins = "Dialogue: 0,0:06:00.00,0:06:01.00,Default,,0,0,0,,Spliced\n";
+    CHECK(ass_track_splice_events(live, 5, 2, ins, strlen(ins)) == 1,
+          "splice on shifted track");
+    // Free while head_offset > 0 (ASan catches any invalid-free of interior pointer!)
+    ass_prune_events(live, 320000);
+    ass_free_track(live);
+
+    // 3. Out-of-order holes in large managed track (prefix + hole in block 1 + hole in block 4)
+    live = parse(buf, len);
+    for (int i = 0; i < 512; i++) {
+        live->events[i].Start = 500000;
+        live->events[i].Duration = 100000;
+    }
+    for (int i = 0; i < 20; i++) { live->events[i].Start = 0; live->events[i].Duration = 500; }
+    for (int i = 80; i < 86; i++) { live->events[i].Start = 0; live->events[i].Duration = 500; }
+    for (int i = 260; i < 270; i++) { live->events[i].Start = 0; live->events[i].Duration = 500; }
+    ass_track_events_modified(live, 0);
+    ass_prune_events(live, 1000);
+    CHECK(live->n_events == 512 - 20 - 6 - 10, "managed holes prune: n=%d", live->n_events);
+    // Verify render parity and second prune at 600001 clears all remaining
+    CHECK(render_hash(renderer, live, 550000) != hash_frame(NULL), "managed holes render");
+    ass_prune_events(live, 600001);
+    CHECK(live->n_events == 0, "managed holes second prune: n=%d", live->n_events);
+    ass_free_track(live);
+
+    // 4. Tail-only expired events (tests tail self-memmove guard)
+    live = parse(buf, len);
+    for (int i = 0; i < 500; i++) { live->events[i].Start = 500000; live->events[i].Duration = 100000; }
+    for (int i = 500; i < 512; i++) { live->events[i].Start = 0; live->events[i].Duration = 500; }
+    ass_track_events_modified(live, 0);
+    ass_prune_events(live, 1000);
+    CHECK(live->n_events == 500, "tail-only prune: n=%d", live->n_events);
+    ass_free_track(live);
+
+    // 5. Unmanaged external track->events pointer: prefix + out-of-order hole
+    live = parse(buf, len);
+    ASS_Event *ext = xmalloc((size_t) live->max_events * sizeof(ASS_Event));
+    memcpy(ext, live->events, (size_t) live->n_events * sizeof(ASS_Event));
+    free(live->events);
+    live->events = ext;
+    for (int i = 0; i < 512; i++) { live->events[i].Start = 500000; live->events[i].Duration = 100000; }
+    for (int i = 0; i < 10; i++) { live->events[i].Start = 0; live->events[i].Duration = 500; }
+    for (int i = 25; i < 31; i++) { live->events[i].Start = 0; live->events[i].Duration = 500; }
+    ass_track_events_modified(live, 0);
+    ass_prune_events(live, 1000);
+    CHECK(live->n_events == 512 - 10 - 6, "external pointer holes prune: n=%d", live->n_events);
+    ass_free_track(live);
+
+    // 6. Auto-prune via ass_configure_prune + ass_render_frame
+    live = parse(buf, len);
+    ass_configure_prune(live, 500);
+    for (int i = 0; i < 400; i += 25) {
+        long long t = i * 1000LL + 400;
+        CHECK(render_hash(renderer, live, t) == render_hash(renderer, ref, t),
+              "auto-prune render parity at %lld", t);
+    }
+    CHECK(live->n_events < 200, "auto-prune reduced events: n=%d", live->n_events);
+    ass_free_track(live);
+    ass_free_track(ref);
+    free(buf);
+}
+
+static char *uu_encode_font(const unsigned char *data, size_t len, size_t *out_len)
+{
+    size_t max_out = ((len + 2) / 3) * 4 + (len / 40) + 16;
+    char *out = xmalloc(max_out);
+    size_t pos = 0, col = 0;
+    for (size_t i = 0; i < len; i += 3) {
+        size_t rem = len - i;
+        uint32_t b0 = data[i];
+        uint32_t b1 = rem > 1 ? data[i + 1] : 0;
+        uint32_t b2 = rem > 2 ? data[i + 2] : 0;
+        uint32_t v = (b0 << 16) | (b1 << 8) | b2;
+        size_t nchars = rem >= 3 ? 4 : rem + 1;
+        for (size_t c = 0; c < nchars; c++) {
+            out[pos++] = (char) (((v >> (18 - 6 * c)) & 63) + 33);
+            if (++col == 80) {
+                out[pos++] = '\n';
+                col = 0;
+            }
+        }
+    }
+    if (col)
+        out[pos++] = '\n';
+    out[pos] = '\0';
+    *out_len = pos;
+    return out;
+}
+
+static void test_embedded_fonts_uu_decode(void)
+{
+    size_t fsize = 0;
+    char *fdata = read_file(srcdir, "compare/test/font2.otf", &fsize);
+    CHECK(fdata && fsize > 0, "read font2.otf for UU test");
+    if (!fdata)
+        return;
+
+    size_t uulen = 0;
+    char *uu = uu_encode_font((const unsigned char *) fdata, fsize, &uulen);
+    const char *head =
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 640\nPlayResY: 360\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+        "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+        "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+        "MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Aileron,36,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
+        "0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\n"
+        "[Fonts]\nfontname: font2.otf\n";
+    const char *tail =
+        "fontname: badsize.ttf\nA\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,Embedded Font Test\n";
+
+    size_t slen = strlen(head) + uulen + strlen(tail);
+    char *script = xmalloc(slen + 1);
+    memcpy(script, head, strlen(head));
+    memcpy(script + strlen(head), uu, uulen);
+    memcpy(script + strlen(head) + uulen, tail, strlen(tail) + 1);
+
+    // Reference library using ass_add_font directly
+    ASS_Library *lib_ref = ass_library_init();
+    ass_set_message_cb(lib_ref, msg_callback, NULL);
+    ass_add_font(lib_ref, "font2.otf", fdata, (int) fsize);
+    ASS_Renderer *r_ref = new_renderer(lib_ref);
+    ASS_Track *t_ref = ass_read_memory(lib_ref, script, slen, NULL);
+    uint64_t h_ref = render_hash(r_ref, t_ref, 1000);
+    CHECK(h_ref != hash_frame(NULL), "embedded font ref produced image");
+
+    // Library with extract_fonts = 1 (zero-copy in-place UU decode + ass_add_font_ref)
+    ASS_Library *lib_ex = ass_library_init();
+    ass_set_message_cb(lib_ex, msg_callback, NULL);
+    ass_set_extract_fonts(lib_ex, 1);
+    ASS_Track *t_ex = ass_read_memory(lib_ex, script, slen, NULL);
+    ASS_Renderer *r_ex = new_renderer(lib_ex);
+    CHECK(t_ex && t_ex->n_events == 1, "extract=1 parsed events after [Fonts]");
+    uint64_t h_ex = render_hash(r_ex, t_ex, 1000);
+    CHECK(h_ex == h_ref, "extract=1 pixel parity with ass_add_font");
+
+    // Library with extract_fonts = 0 (skip UU buffering/decoding, still parses [Events])
+    ASS_Library *lib_no = ass_library_init();
+    ass_set_message_cb(lib_no, msg_callback, NULL);
+    ass_set_extract_fonts(lib_no, 0);
+    ASS_Track *t_no = ass_read_memory(lib_no, script, slen, NULL);
+    CHECK(t_no && t_no->n_events == 1, "extract=0 parsed events after [Fonts]");
+
+    ass_free_track(t_no);
+    ass_library_done(lib_no);
+    ass_free_track(t_ex);
+    ass_renderer_done(r_ex);
+    ass_library_done(lib_ex);
+    ass_free_track(t_ref);
+    ass_renderer_done(r_ref);
+    ass_library_done(lib_ref);
+    free(script);
+    free(uu);
+    free(fdata);
+}
+
+static void test_parser_formats_timecode_utf8(void)
+{
+    // 1. Custom Format order, duplicate columns, changing Format twice (ABA check),
+    //    timecode edge cases, parse_int_header hex/negative/overflow/leading-space,
+    //    and style MRU with 'D'-prefixed names.
+    const char *custom =
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 640\nPlayResY: 360\n"
+        "LayoutResX: 0x10\n"
+        "[V4+ Styles]\n"
+        "Format: Fontsize, Name, Fontname, PrimaryColour, Alignment\n"
+        "Style: 28,Dialog,Aileron,&H00112233,5\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, Alignment\n"
+        "Style: Default,Aileron,24,&H00FFFFFF,2\n"
+        "Style: Top,Aileron,20,&H0000FFFF,8\n"
+        "Style: Sign1,Aileron,20,&H0000FF00,2\n"
+        "Style: Sign2,Aileron,20,&H00FF0000,2\n"
+        "[Events]\n"
+        "Format: Effect, MarginV, MarginR, MarginL, Actor, Style, End, Start, Layer, Text\n"
+        "Dialogue: fx1,&H10,0x10, 0x10,Alice,Dialog, 0:00:05.50, +0:00:01.25, -2,First line\n"
+        "Dialogue: fx2,4294967297,2147483648,15,Bob,default,0:00:04.00,0:00:02.00,0,Second\n"
+        "Dialogue: fx3,0,0,0,Car,Dialog,bad,0:00:00.00,1,BadEnd\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 3,0:00:10.00,0:00:12.00,Dialog,Dan,1,2,3,fx4,Standard after custom  \t \n";
+
+    ASS_Track *t = ass_read_memory(library, (char *) custom, strlen(custom), "UTF-8");
+    CHECK(t && t->n_events == 4, "custom format parse: n=%d", t ? t->n_events : -1);
+    if (t && t->n_events == 4) {
+        // LayoutResX: " 0x10" has leading space -> base 10 -> 0 (matches upstream parse_int_header)
+        CHECK(t->LayoutResX == 0, "parse_int_header leading-space 0x10: %d", t->LayoutResX);
+        CHECK(t->events[0].Layer == -2 && t->events[0].Start == 1250 &&
+              t->events[0].Duration == 4250 && t->events[0].MarginV == 16 &&
+              t->events[0].MarginR == 16 && t->events[0].MarginL == 16 &&
+              !strcmp(t->events[0].Name, "Alice") && !strcmp(t->events[0].Effect, "fx1") &&
+              !strcmp(t->styles[t->events[0].Style].Name, "Dialog"),
+              "custom event 0 fields");
+        CHECK(t->events[1].MarginV == 1 && t->events[1].MarginR == INT32_MIN &&
+              !strcmp(t->styles[t->events[1].Style].Name, "Default"),
+              "custom event 1 overflow & default case");
+        CHECK(t->events[2].Start == 0 && t->events[2].Duration == 0,
+              "custom event 2 bad timestamp");
+        CHECK(t->events[3].Layer == 3 && t->events[3].Start == 10000 &&
+              t->events[3].Duration == 2000 && t->events[3].MarginL == 1 &&
+              t->events[3].MarginR == 2 && t->events[3].MarginV == 3 &&
+              !strcmp(t->events[3].Text, "Standard after custom"),
+              "event 3 after second Format:");
+    }
+    ass_free_track(t);
+
+    // 2. Valid UTF-8 (2-, 3-, 4-byte) with codepage="UTF-8" matches codepage=NULL
+    const char *u8 =
+        "[Script Info]\nScriptType: v4.00+\n[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,Caf\xc3\xa9 \xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e \xf0\x9f\x98\x80\n";
+    ASS_Track *tu1 = ass_read_memory(library, (char *) u8, strlen(u8), "UTF-8");
+    ASS_Track *tu2 = ass_read_memory(library, (char *) u8, strlen(u8), NULL);
+    CHECK(tu1 && tu2 && events_equal(tu1, tu2, "valid UTF-8 parity"), "valid UTF-8");
+    ass_free_track(tu1);
+    ass_free_track(tu2);
+
+    // 3. Invalid UTF-8 sequences with codepage="UTF-8" must fail (match iconv rejection)
+    const char *bad_u8[] = {
+        "[Script Info]\nScriptType: v4.00+\n; \xff\n",
+        "[Script Info]\nScriptType: v4.00+\n; \xc0\x80\n",
+        "[Script Info]\nScriptType: v4.00+\n; \xed\xa0\x80\n",
+        "[Script Info]\nScriptType: v4.00+\n; \xe2\x82\n",
+        "[Script Info]\nScriptType: v4.00+\n; \x80\n",
+    };
+    for (size_t i = 0; i < sizeof(bad_u8) / sizeof(bad_u8[0]); i++) {
+        ASS_Track *tb = ass_read_memory(library, (char *) bad_u8[i], strlen(bad_u8[i]), "UTF-8");
+        CHECK(tb == NULL, "invalid UTF-8 case %zu unexpectedly succeeded", i);
+        ass_free_track(tb);
+    }
+
+    // 4. Long line (> 1024 stack buffer) via ass_read_memory and ass_process_data
+    size_t lcap = 4096;
+    char *lbuf = xmalloc(lcap);
+    int lp = snprintf(lbuf, lcap,
+        "[Script Info]\nScriptType: v4.00+\n[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,");
+    memset(lbuf + lp, 'Z', 2500);
+    lbuf[lp + 2500] = '\n';
+    lbuf[lp + 2501] = '\0';
+    ASS_Track *tl = ass_read_memory(library, lbuf, (size_t) lp + 2501, NULL);
+    CHECK(tl && tl->n_events == 1 && strlen(tl->events[0].Text) == 2500,
+          "long line ass_read_memory");
+    ass_free_track(tl);
+
+    ASS_Track *td = ass_new_track(library);
+    ass_process_data(td, lbuf, lp + 2501);
+    CHECK(td->n_events == 1 && strlen(td->events[0].Text) == 2500,
+          "long line ass_process_data");
+    ass_free_track(td);
+    free(lbuf);
+}
+
+static void test_composite_cache_grow_parity(void)
+{
+    // Build > 300 distinct long events (64+ glyphs each => BitmapRef array > 1500 bytes,
+    // triggering bulk ass_hash_buf, bulk memcmp, and composite_cache grow_map past 256 buckets!)
+    size_t cap = 1 << 17, pos = 0;
+    char *buf = xmalloc(cap);
+    pos += snprintf(buf + pos, cap - pos,
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 640\nPlayResY: 360\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+        "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+        "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+        "MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Aileron,16,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
+        "0,0,0,0,100,100,0,0,1,1,1,7,5,5,5,1\n[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n");
+    for (int i = 0; i < 320; i++) {
+        char ts[32], te[32];
+        format_time(ts, sizeof(ts), i * 100LL);
+        format_time(te, sizeof(te), i * 100LL + 90);
+        pos += snprintf(buf + pos, cap - pos,
+            "Dialogue: 0,%s,%s,Default,,0,0,0,,{\\an7\\pos(5,5)}"
+            "CompositeCacheGrowTestLine_%03d_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\n",
+            ts, te, i);
+    }
+
+    ASS_Track *ta = parse(buf, pos);
+    ASS_Track *tb = parse(buf, pos);
+    ASS_Renderer *ra = new_renderer(library);
+    ASS_Renderer *rb = new_renderer(library);
+    ass_set_cache_limits(ra, 1000, 64);
+    ass_set_cache_limits(rb, 100, 1);
+
+    // Pass 1: populate & trigger grow_map (> 256 buckets)
+    for (int i = 0; i < 320; i++) {
+        long long t = i * 100LL + 40;
+        CHECK(render_hash(ra, ta, t) == render_hash(rb, tb, t),
+              "composite cache grow pass 1 at %d", i);
+    }
+    // Pass 2: repeated lookups hitting stored-hash + bulk memcmp path
+    for (int i = 0; i < 320; i += 5) {
+        long long t = i * 100LL + 40;
+        CHECK(render_hash(ra, ta, t) == render_hash(rb, tb, t),
+              "composite cache hit pass 2 at %d", i);
+    }
+
+    ass_renderer_done(ra);
+    ass_renderer_done(rb);
+    ass_free_track(ta);
+    ass_free_track(tb);
+    free(buf);
+}
+
 int main(int argc, char *argv[])
 {
     if (argc > 1)
@@ -1469,6 +1939,11 @@ int main(int argc, char *argv[])
     test_frame_dispatch();
     test_add_font_ref();
     test_core_perf_invariants();
+    test_readorder_hybrid_set();
+    test_prune_events_prefix_and_holes();
+    test_embedded_fonts_uu_decode();
+    test_parser_formats_timecode_utf8();
+    test_composite_cache_grow_parity();
 
     ass_renderer_done(renderer);
     ass_library_done(library);
