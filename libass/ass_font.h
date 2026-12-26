@@ -35,10 +35,24 @@ typedef struct ass_font ASS_Font;
 #define VERTICAL_LOWER_BOUND 0x02f1
 
 #define ASS_FONT_MAX_FACES 10
-#define ASS_FONT_MISSING_CACHE_SIZE 256
+#define ASS_FONT_CMAP_CACHE_SIZE 256
+
+typedef struct {
+    uint32_t sym;
+    uint32_t gid;
+} AssCmapEntry;
 #define DECO_UNDERLINE     1
 #define DECO_STRIKETHROUGH 2
 #define DECO_ROTATE        4
+
+typedef struct {
+    FT_CharMap cmap;
+    uint32_t symbol_offset;
+    uint8_t is_symbol_glyph_set;
+    uint8_t valid;
+} ASS_FontSymbolCache;
+
+struct ass_iconv_cache;
 
 struct ass_font {
     ASS_FontDesc desc;
@@ -48,9 +62,14 @@ struct ass_font {
     FT_Face faces[ASS_FONT_MAX_FACES];
     struct hb_font_t *hb_fonts[ASS_FONT_MAX_FACES];
     uint8_t faces_arabic_charset[ASS_FONT_MAX_FACES];
+    AssCmapEntry *faces_cmap_cache[ASS_FONT_MAX_FACES];
+    ASS_FontSymbolCache faces_symbol_cache[ASS_FONT_MAX_FACES];
+    struct ass_iconv_cache *mb_iconv;
     int n_faces;
     uint32_t missing_cache_epoch;
-    uint32_t missing_cache[ASS_FONT_MISSING_CACHE_SIZE];
+    uint32_t *missing_cache;
+    uint32_t missing_cache_cap;
+    uint32_t missing_cache_count;
 };
 
 void ass_charmap_magic(ASS_Library *library, FT_Face face);
@@ -64,8 +83,9 @@ void ass_font_get_asc_desc(ASS_Font *font, int face_index,
 int ass_font_get_index(ASS_FontSelector *fontsel, ASS_Font *font,
                        uint32_t symbol, int *face_index, int *glyph_index);
 uint32_t ass_font_index_magic(FT_Face face, uint32_t symbol);
-uint32_t ass_font_index_magic_cached(FT_Face face, uint8_t arabic_charset,
+uint32_t ass_font_index_magic_cached(ASS_Font *font, int face_index,
                                      uint32_t symbol);
+uint32_t ass_font_get_face_gid(ASS_Font *font, int face_index, uint32_t symbol);
 bool ass_font_get_glyph(ASS_Font *font, int face_index, int index,
                         ASS_Hinting hinting);
 void ass_font_clear(ASS_Font *font);

@@ -52,6 +52,9 @@ typedef struct {
     bool valid;
     size_t count;
     struct tag_token *tokens;
+    OutlineHashValue *clip_outline;
+    size_t clip_offset;
+    size_t clip_len;
 } TagsHashValue;
 
 // Create definitions for bitmap, outline and composite hash keys

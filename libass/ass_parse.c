@@ -97,13 +97,16 @@ typedef enum {
 
 static GraphemeCategory get_grapheme_category(unsigned codepoint)
 {
-    // Fast-path for ASCII & Latin-1/Latin Extended (< 0x300):
-    // Printable 0x20..0x7E and 0xA0..0x2FF are always GC_OTHER; 0x7F..0x9F are GC_CONTROL.
+    // Fast-path for ASCII & Latin-1/Latin Extended (< 0x300), CJK (0x2100..0xA95F),
+    // and main Arabic letters (0x061B..0x064A):
     if (codepoint >= 0x20 && codepoint < 0x300) {
         if (codepoint < 0x7F || codepoint >= 0xA0)
             return GC_OTHER;
         return GC_CONTROL;
     }
+    if ((codepoint >= 0x2100 && codepoint < 0xA960) ||
+        (codepoint >= 0x061B && codepoint <= 0x064A))
+        return GC_OTHER;
 
     if (codepoint == 0x000D) return GC_CR;
     if (codepoint == 0x000A) return GC_LF;
@@ -348,10 +351,20 @@ static void change_color(uint32_t *var, uint32_t new, double pwr)
     (*var) = (ass_bswap32(cc & 0xffffff)) | _a(*var);
 }
 
+void ass_change_color(uint32_t *var, uint32_t new_c, double pwr)
+{
+    change_color(var, new_c, pwr);
+}
+
 // like change_color, but for alpha component only
 static inline void change_alpha(uint32_t *var, int32_t new, double pwr)
 {
     *var = (*var & 0xFFFFFF00) | (uint8_t)calc_anim_int32(new, _a(*var), pwr);
+}
+
+void ass_change_alpha(uint32_t *var, int32_t new_a, double pwr)
+{
+    change_alpha(var, new_a, pwr);
 }
 
 /**
@@ -553,11 +566,12 @@ typedef struct {
 } TagCompiler;
 
 static void exec_tags(RenderContext *state, char *base, const TagToken *tok,
-                      const TagToken *end, TagExecState *x);
+                      const TagToken *end, TagExecState *x,
+                      TagsHashValue *cached_tags);
 
 static void flush_tags(TagCompiler *c)
 {
-    exec_tags(c->state, c->start, c->tokens, c->tokens + c->count, &c->exec);
+    exec_tags(c->state, c->start, c->tokens, c->tokens + c->count, &c->exec, NULL);
     c->count = 0;
 }
 
@@ -936,18 +950,12 @@ static size_t build_tags(TagToken *tokens, size_t capacity,
 // Blocks whose text or tokens are larger than this are not cached, so that
 // a single block cannot take up a large part of the cache. They are compiled
 // and applied in pieces every time instead, as when caching fails.
-#define MAX_CACHED_TAGS_SIZE (TAGS_CACHE_MAX_SIZE / 64)
-#define MAX_CACHED_TAGS_COUNT (MAX_CACHED_TAGS_SIZE / sizeof(TagToken))
+#define MAX_CACHED_TAGS_SIZE (TAGS_CACHE_MAX_SIZE / 4)
+#define MAX_CACHED_TAGS_COUNT (TAGS_CACHE_MAX_SIZE / 64 / sizeof(TagToken))
 
 static bool is_cacheable(char *start, char *end)
 {
-    size_t len = end - start;
-    if (len >= MAX_CACHED_TAGS_SIZE)
-        return false;
-    // count_tags() is at most 1.5 times the length,
-    // so only long blocks need to be counted.
-    return len <= MAX_CACHED_TAGS_COUNT / 2 ||
-           count_tags(start, end) <= MAX_CACHED_TAGS_COUNT;
+    return (size_t) (end - start) < MAX_CACHED_TAGS_SIZE;
 }
 
 // Compile a {...} block for the tag cache. The key holds a copy of the block.
@@ -959,16 +967,41 @@ size_t ass_tags_construct(void *key, void *value, void *priv)
     char *end = start + k->text.len - 1;
     size_t size = sizeof(TagsHashKey) + sizeof(TagsHashValue) + k->text.len + 1;
 
-    size_t capacity = count_tags(start, end);
-    v->tokens = ass_realloc_array(NULL, capacity, sizeof(TagToken));
-    v->valid = v->tokens;
-    v->count = 0;
-    if (!v->valid)
-        return size;
-    v->count = build_tags(v->tokens, capacity, start, end);
+    v->clip_outline = NULL;
+    v->clip_offset = 0;
+    v->clip_len = 0;
 
-    // Keep only the room that is used; for a block without \t,
-    // count_tags() reserves half as much again as it needs.
+    size_t capacity = count_tags(start, end);
+    if (capacity > MAX_CACHED_TAGS_COUNT) {
+        v->tokens = NULL;
+        v->valid = false;
+        v->count = 0;
+        return size;
+    }
+    TagToken stack_buf[TAG_CHUNK_SIZE];
+    TagToken *tmp = capacity <= TAG_CHUNK_SIZE ? stack_buf
+                    : ass_realloc_array(NULL, capacity, sizeof(TagToken));
+    if (!tmp) {
+        v->tokens = NULL;
+        v->valid = false;
+        v->count = 0;
+        return size;
+    }
+    v->count = build_tags(tmp, capacity, start, end);
+    if (tmp == stack_buf) {
+        v->tokens = v->count ? malloc(v->count * sizeof(TagToken)) : NULL;
+        if (v->count && !v->tokens) {
+            v->valid = false;
+            v->count = 0;
+            return size;
+        }
+        if (v->count)
+            memcpy(v->tokens, stack_buf, v->count * sizeof(TagToken));
+        v->valid = true;
+        return size + v->count * sizeof(TagToken);
+    }
+    v->tokens = tmp;
+    v->valid = true;
     if (v->count < capacity) {
         TagToken *tokens =
             ass_realloc_array(v->tokens, v->count, sizeof(TagToken));
@@ -1000,13 +1033,45 @@ static uint32_t style_color(ASS_Style *style, int index)
  * \param x \t state, which is updated so that the tokens of a block
  *          can be applied in several pieces
  */
+static inline void push_color_anim_op(RenderContext *state, uint8_t op,
+                                      uint8_t ch, uint32_t val)
+{
+    if (state->event_cache_kind == EVENT_CACHE_NONE ||
+        state->event_cache_kind == EVENT_CACHE_KARAOKE ||
+        state->event_cache_kind == EVENT_CACHE_TRANSLATE)
+        return;
+    if (state->n_color_ops >= MAX_COLOR_ANIM_OPS) {
+        state->event_cache_kind = EVENT_CACHE_NONE;
+        return;
+    }
+    ColorAnimOp *o = &state->color_ops[state->n_color_ops++];
+    o->op = op;
+    o->channel = ch;
+    o->val = val;
+    if (op <= 2) {
+        o->t1 = state->cur_t_t1;
+        o->t2 = state->cur_t_t2;
+        o->accel = state->cur_t_accel;
+    } else {
+        o->t1 = 0;
+        o->t2 = 0;
+        o->accel = 1.0;
+    }
+    state->color_ops_dirty = true;
+}
+
 static void exec_tags(RenderContext *state, char *base, const TagToken *tok,
-                      const TagToken *end, TagExecState *x)
+                      const TagToken *end, TagExecState *x,
+                      TagsHashValue *cached_tags)
 {
     ASS_Renderer *render_priv = state->renderer;
     double pwr = x->pwr;
     bool nested = x->nested;
     for (; tok < end; tok++) {
+        if (nested && tok->type != TAG_COLOR && tok->type != TAG_ALPHA &&
+            tok->type != TAG_ALPHA_N && tok->type != TAG_T_END) {
+            state->event_cache_kind = EVENT_CACHE_NONE;
+        }
         switch (tok->type) {
         case TAG_XBORD: {
             double val;
@@ -1085,6 +1150,28 @@ static void exec_tags(RenderContext *state, char *base, const TagToken *tok,
                 state->clip_drawing_text.len = tok->v.str.len;
                 state->clip_drawing_scale = tok->v.str.scale;
                 state->clip_drawing_mode = tok->index;
+                if (cached_tags) {
+                    if (cached_tags->clip_outline &&
+                        cached_tags->clip_offset == tok->v.str.offset &&
+                        cached_tags->clip_len == tok->v.str.len) {
+                        ass_cache_inc_ref(cached_tags->clip_outline);
+                        state->clip_drawing_outline = cached_tags->clip_outline;
+                    } else if (!cached_tags->clip_outline) {
+                        OutlineHashKey ol_key;
+                        ol_key.type = OUTLINE_DRAWING;
+                        ol_key.u.drawing.text = state->clip_drawing_text;
+                        OutlineHashValue *ol = ass_cache_get(
+                            render_priv->cache.outline_cache, &ol_key, render_priv);
+                        if (ol) {
+                            ass_cache_inc_ref(ol);
+                            cached_tags->clip_outline = ol;
+                            cached_tags->clip_offset = tok->v.str.offset;
+                            cached_tags->clip_len = tok->v.str.len;
+                            ass_cache_inc_ref(ol);
+                            state->clip_drawing_outline = ol;
+                        }
+                    }
+                }
             }
             break;
         case TAG_BLUR:
@@ -1159,7 +1246,6 @@ static void exec_tags(RenderContext *state, char *base, const TagToken *tok,
             break;
         }
         case TAG_MOVE: {
-            state->event_cache_kind = EVENT_CACHE_NONE;
             double x1 = tok->v.move.x1, y1 = tok->v.move.y1;
             double x2 = tok->v.move.x2, y2 = tok->v.move.y2;
             int32_t t1 = tok->v.move.t1, t2 = tok->v.move.t2;
@@ -1185,6 +1271,19 @@ static void exec_tags(RenderContext *state, char *base, const TagToken *tok,
                 state->pos_y = y;
                 state->detect_collisions = 0;
                 state->evt_type |= EVENT_POSITIONED;
+                if (state->event_cache_kind == EVENT_CACHE_STATIC ||
+                    state->event_cache_kind == EVENT_CACHE_FAD_ONLY) {
+                    state->event_cache_kind = EVENT_CACHE_TRANSLATE;
+                    state->has_move_tag = true;
+                    state->move_x1 = x1;
+                    state->move_y1 = y1;
+                    state->move_x2 = x2;
+                    state->move_y2 = y2;
+                    state->move_t1 = t1;
+                    state->move_t2 = t2;
+                } else {
+                    state->event_cache_kind = EVENT_CACHE_NONE;
+                }
             }
             break;
         }
@@ -1224,10 +1323,22 @@ static void exec_tags(RenderContext *state, char *base, const TagToken *tok,
             if (tok->has_arg) {
                 for (int i = 0; i < 4; ++i)
                     change_alpha(&state->c[i], tok->v.i[0], pwr);
+                if (nested)
+                    push_color_anim_op(state, 2, 0, (uint32_t) tok->v.i[0]);
+                else if (state->n_color_ops > 0 || state->event_cache_kind == EVENT_CACHE_COLOR_T)
+                    push_color_anim_op(state, 5, 0, (uint32_t) tok->v.i[0]);
+                else
+                    for (int i = 0; i < 4; ++i)
+                        state->color_init_c[i] = state->c[i];
             } else {
-                for (int i = 0; i < 4; ++i)
-                    change_alpha(&state->c[i],
-                                 _a(style_color(state->style, i)), 1);
+                for (int i = 0; i < 4; ++i) {
+                    uint32_t a = _a(style_color(state->style, i));
+                    change_alpha(&state->c[i], a, 1);
+                    if (nested || state->n_color_ops > 0 || state->event_cache_kind == EVENT_CACHE_COLOR_T)
+                        push_color_anim_op(state, 4, (uint8_t) i, a);
+                    else
+                        state->color_init_c[i] = state->c[i];
+                }
             }
             break;
         case TAG_AN: {
@@ -1284,8 +1395,10 @@ static void exec_tags(RenderContext *state, char *base, const TagToken *tok,
                 state->parsed_tags |= PARSED_FADE;
                 if (state->text_info.length > 0) {
                     state->event_cache_kind = EVENT_CACHE_NONE;
-                } else if (state->event_cache_kind == EVENT_CACHE_STATIC) {
-                    state->event_cache_kind = EVENT_CACHE_FAD_ONLY;
+                } else if (state->event_cache_kind != EVENT_CACHE_NONE) {
+                    state->event_has_fade = true;
+                    if (state->event_cache_kind == EVENT_CACHE_STATIC)
+                        state->event_cache_kind = EVENT_CACHE_FAD_ONLY;
                     state->fade_a1 = a1;
                     state->fade_a2 = a2;
                     state->fade_a3 = a3;
@@ -1306,7 +1419,6 @@ static void exec_tags(RenderContext *state, char *base, const TagToken *tok,
             }
             break;
         case TAG_T: {
-            state->event_cache_kind = EVENT_CACHE_NONE;
             int32_t t1 = tok->v.t.t1, t2 = tok->v.t.t2, t, delta_t;
             double k;
             state->detect_collisions = 0;
@@ -1323,13 +1435,35 @@ static void exec_tags(RenderContext *state, char *base, const TagToken *tok,
                 k = pow((double) (int32_t) ((uint32_t) t - t1) / delta_t,
                         tok->v.t.accel);
             }
-            if (nested)
+            if (nested) {
+                state->event_cache_kind = EVENT_CACHE_NONE;
                 pwr = k;
+            }
             if (tok->flag) {
+                if (state->event_cache_kind == EVENT_CACHE_STATIC ||
+                    state->event_cache_kind == EVENT_CACHE_FAD_ONLY ||
+                    state->event_cache_kind == EVENT_CACHE_COLOR_T) {
+                    state->event_cache_kind = EVENT_CACHE_COLOR_T;
+                    state->cur_t_t1 = t1;
+                    state->cur_t_t2 = t2;
+                    state->cur_t_accel = tok->v.t.accel;
+                } else {
+                    state->event_cache_kind = EVENT_CACHE_NONE;
+                }
                 // The rest of the block is the body of this \t tag.
                 pwr = k;
                 nested = true;
             } else if (tok->index) {
+                if (state->event_cache_kind == EVENT_CACHE_STATIC ||
+                    state->event_cache_kind == EVENT_CACHE_FAD_ONLY ||
+                    state->event_cache_kind == EVENT_CACHE_COLOR_T) {
+                    state->event_cache_kind = EVENT_CACHE_COLOR_T;
+                    state->cur_t_t1 = t1;
+                    state->cur_t_t2 = t2;
+                    state->cur_t_accel = tok->v.t.accel;
+                } else {
+                    state->event_cache_kind = EVENT_CACHE_NONE;
+                }
                 x->outer_pwr = pwr;
                 x->outer_nested = nested;
                 pwr = k;
@@ -1342,18 +1476,40 @@ static void exec_tags(RenderContext *state, char *base, const TagToken *tok,
             nested = x->outer_nested;
             break;
         case TAG_COLOR:
-            if (tok->has_arg)
+            if (tok->has_arg) {
                 change_color(&state->c[tok->index], tok->v.color, pwr);
-            else
-                change_color(&state->c[tok->index],
-                             style_color(state->style, tok->index), 1);
+                if (nested)
+                    push_color_anim_op(state, 0, tok->index, tok->v.color);
+                else if (state->n_color_ops > 0 || state->event_cache_kind == EVENT_CACHE_COLOR_T)
+                    push_color_anim_op(state, 3, tok->index, tok->v.color);
+                else
+                    state->color_init_c[tok->index] = state->c[tok->index];
+            } else {
+                uint32_t sc = style_color(state->style, tok->index);
+                change_color(&state->c[tok->index], sc, 1);
+                if (nested || state->n_color_ops > 0 || state->event_cache_kind == EVENT_CACHE_COLOR_T)
+                    push_color_anim_op(state, 3, tok->index, sc);
+                else
+                    state->color_init_c[tok->index] = state->c[tok->index];
+            }
             break;
         case TAG_ALPHA_N:
-            if (tok->has_arg)
+            if (tok->has_arg) {
                 change_alpha(&state->c[tok->index], tok->v.i[0], pwr);
-            else
-                change_alpha(&state->c[tok->index],
-                             _a(style_color(state->style, tok->index)), 1);
+                if (nested)
+                    push_color_anim_op(state, 1, tok->index, (uint32_t) tok->v.i[0]);
+                else if (state->n_color_ops > 0 || state->event_cache_kind == EVENT_CACHE_COLOR_T)
+                    push_color_anim_op(state, 4, tok->index, (uint32_t) tok->v.i[0]);
+                else
+                    state->color_init_c[tok->index] = state->c[tok->index];
+            } else {
+                uint32_t sa = _a(style_color(state->style, tok->index));
+                change_alpha(&state->c[tok->index], sa, 1);
+                if (nested || state->n_color_ops > 0 || state->event_cache_kind == EVENT_CACHE_COLOR_T)
+                    push_color_anim_op(state, 4, tok->index, sa);
+                else
+                    state->color_init_c[tok->index] = state->c[tok->index];
+            }
             break;
         case TAG_R:
             state->event_cache_kind = EVENT_CACHE_NONE;
@@ -1394,7 +1550,12 @@ static void exec_tags(RenderContext *state, char *base, const TagToken *tok,
             break;
         }
         case TAG_KT: {
-            state->event_cache_kind = EVENT_CACHE_NONE;
+            if (state->event_cache_kind == EVENT_CACHE_STATIC ||
+                state->event_cache_kind == EVENT_CACHE_FAD_ONLY ||
+                state->event_cache_kind == EVENT_CACHE_KARAOKE)
+                state->event_cache_kind = EVENT_CACHE_KARAOKE;
+            else
+                state->event_cache_kind = EVENT_CACHE_NONE;
             // v4++
             double val = 0;
             if (tok->has_arg)
@@ -1407,7 +1568,12 @@ static void exec_tags(RenderContext *state, char *base, const TagToken *tok,
         case TAG_KF:
         case TAG_KO:
         case TAG_K: {
-            state->event_cache_kind = EVENT_CACHE_NONE;
+            if (state->event_cache_kind == EVENT_CACHE_STATIC ||
+                state->event_cache_kind == EVENT_CACHE_FAD_ONLY ||
+                state->event_cache_kind == EVENT_CACHE_KARAOKE)
+                state->event_cache_kind = EVENT_CACHE_KARAOKE;
+            else
+                state->event_cache_kind = EVENT_CACHE_NONE;
             double val = 100;
             if (tok->has_arg)
                 val = tok->v.d[0];
@@ -1509,7 +1675,7 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end)
         bool hit = val && val->valid;
         if (hit) {
             TagExecState x = { .pwr = 1. };
-            exec_tags(state, p, val->tokens, val->tokens + val->count, &x);
+            exec_tags(state, p, val->tokens, val->tokens + val->count, &x, val);
         }
         // Unlike the other caches, this is limited after every block,
         // so that a frame with many different blocks cannot exceed it.
@@ -1576,6 +1742,7 @@ void ass_apply_transition_effects(RenderContext *state)
         // maxuimum there, before converting back.
         double scale_x = ((double) layout_res.x) / render_priv->track->PlayResX;
         delay = ((int) FFMAX(delay / scale_x, 1)) * scale_x;
+        state->scroll_delay_x = delay;
         state->scroll_shift =
             (render_priv->time - event->Start) / delay;
         state->evt_type |= EVENT_HSCROLL;
@@ -1606,6 +1773,7 @@ void ass_apply_transition_effects(RenderContext *state)
         // See explanation for Banner
         double scale_y = ((double) layout_res.y) / render_priv->track->PlayResY;
         delay = ((int) FFMAX(delay / scale_y, 1)) * scale_y;
+        state->scroll_delay_y = delay;
         state->scroll_shift =
             (render_priv->time - event->Start) / delay;
         if (v[0] < v[1]) {
@@ -1683,25 +1851,29 @@ void ass_process_karaoke_effects(RenderContext *state)
         if (effect_type != EF_KARAOKE_KF)
             tm_end = tm_start;
 
+        GlyphInfo *first_visible = start, *last_visible = end - 1;
+        while (first_visible < last_visible && first_visible->skip)
+            ++first_visible;
+        while (first_visible < last_visible && last_visible->skip)
+            --last_visible;
+
+        int x_start = first_visible->pos.x;
+        int x_end = last_visible->pos.x + (uint32_t) last_visible->advance.x;
+        double frz = fmod(start->frz, 360);
+        bool rtl_fill = (frz > 90 && frz < 270);
+        bool swapped = false;
+
         int x;
         if (tm_current < tm_start)
             x = -100000000;
         else if (tm_current >= tm_end)
             x = 100000000;
         else {
-            GlyphInfo *first_visible = start, *last_visible = end - 1;
-            while (first_visible < last_visible && first_visible->skip)
-                ++first_visible;
-            while (first_visible < last_visible && last_visible->skip)
-                --last_visible;
-
-            int x_start = first_visible->pos.x;
-            int x_end = last_visible->pos.x + (uint32_t) last_visible->advance.x;
             double dt = (double) (tm_current - tm_start) / (tm_end - tm_start);
-            double frz = fmod(start->frz, 360);
-            if (frz > 90 && frz < 270) {
+            if (rtl_fill) {
                 // Fill from right to left
                 dt = 1 - dt;
+                swapped = true;
                 for (GlyphInfo *info = start; info < end; info++) {
                     uint32_t tmp = info->c[0];
                     info->c[0] = info->c[1];
@@ -1714,6 +1886,14 @@ void ass_process_karaoke_effects(RenderContext *state)
         for (GlyphInfo *info = start; info < end; info++) {
             info->effect_type = effect_type;
             info->effect_timing = x - (uint32_t) info->pos.x;
+            info->k_tm_start = tm_start;
+            info->k_tm_end = tm_end;
+            info->k_x_start = x_start;
+            info->k_x_end = x_end;
+            info->k_origin_pos_x = info->pos.x;
+            info->k_rtl_fill = rtl_fill;
+            info->k_swapped = swapped;
+            info->k_has_timing = true;
         }
     }
 }
