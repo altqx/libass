@@ -68,6 +68,7 @@ struct parser_priv {
 
     long long prune_delay;
     long long prune_next_ts;
+    int prune_deferred;
 
     // [min Start, max Start + Duration] of each block of EVENT_BLOCK_SIZE
     // consecutive events, used by ass_render_frame to skip inactive events
@@ -75,6 +76,11 @@ struct parser_priv {
     long long *event_block_end;
     int event_block_cap;    // allocated size in blocks
     int event_blocks_valid; // summaries are current for events [0, valid)
+
+    // lazy open-addressed style name -> last sid hash table
+    int *style_hash;
+    size_t style_hash_cap;
+    int style_hash_built_n;
 
     // bumped by ass_track_reset_layout_state; event render_priv from an
     // older epoch is treated as absent (no collision placement history)

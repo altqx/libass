@@ -88,6 +88,7 @@ struct font_selector {
 
     // uid counter
     int uid;
+    uint32_t epoch;
 
     // fallbacks
     char *family_default;
@@ -516,6 +517,7 @@ ass_font_provider_add_font(ASS_FontProvider *provider,
     info->provider = provider;
 
     selector->n_font++;
+    selector->epoch++;
 
     free_font_info(&implicit_meta);
     free(implicit_meta.postscript_name);
@@ -557,6 +559,12 @@ static void ass_fontselect_cleanup(ASS_FontSelector *selector)
     }
 
     selector->n_font = w;
+    selector->epoch++;
+}
+
+uint32_t ass_fontselect_epoch(const ASS_FontSelector *selector)
+{
+    return selector ? selector->epoch : 0;
 }
 
 void ass_font_provider_free(ASS_FontProvider *provider)

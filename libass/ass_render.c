@@ -35,6 +35,12 @@
 #include "ass_priv.h"
 #include "ass_shaper.h"
 
+#define WYHASH_LITTLE_ENDIAN 1
+#if defined(__wasm__) || (!defined(__SIZEOF_INT128__) && UINTPTR_MAX <= UINT32_MAX)
+#define WYHASH_32BIT_MUM 1
+#endif
+#include "wyhash.h"
+
 // Pooled image nodes are poisoned in ASan builds,
 // so stale ASS_Image pointers are still caught there.
 #if defined(__SANITIZE_ADDRESS__)
@@ -201,6 +207,10 @@ void ass_renderer_done(ASS_Renderer *render_priv)
         return;
 
     ass_atlas_state_free(render_priv, render_priv->atlas);
+    ass_event_cache_clear(render_priv);
+    free(render_priv->event_cache);
+    free(render_priv->style_fp);
+    free(render_priv->style_fp_frame);
     ass_frame_unref(render_priv, render_priv->images_root);
     ass_frame_unref(render_priv, render_priv->prev_images_root);
     ASS_ImagePriv *pooled = render_priv->image_pool;
@@ -1014,9 +1024,13 @@ static ASS_Image *render_text(ImageContext *state)
         if (!info->image || !info->image->bm_s.buffer || state->border_style == 4)
             continue;
 
+        ASS_Image **prev_tail = tail;
         tail =
             render_glyph(state, &info->image->bm_s, info->x, info->y, info->c[3], 0,
                          1000000, tail, IMAGE_TYPE_SHADOW, info->image);
+        *tail = NULL;
+        for (ASS_Image *img = *prev_tail; img; img = img->next)
+            ((ASS_ImagePriv *) img)->base_color = info->base_c[3];
     }
 
     for (unsigned i = 0; i < n_bitmaps; i++) {
@@ -1028,9 +1042,13 @@ static ASS_Image *render_text(ImageContext *state)
                 && (info->effect_timing <= 0)) {
             // do nothing
         } else {
+            ASS_Image **prev_tail = tail;
             tail =
                 render_glyph(state, &info->image->bm_o, info->x, info->y, info->c[2],
                              0, 1000000, tail, IMAGE_TYPE_OUTLINE, info->image);
+            *tail = NULL;
+            for (ASS_Image *img = *prev_tail; img; img = img->next)
+                ((ASS_ImagePriv *) img)->base_color = info->base_c[2];
         }
     }
 
@@ -1056,10 +1074,15 @@ static ASS_Image *render_text(ImageContext *state)
                 render_glyph(state, &info->image->bm, info->x, info->y, info->c[0],
                              info->c[1], info->effect_timing, tail,
                              IMAGE_TYPE_CHARACTER, info->image);
-        } else
+        } else {
+            ASS_Image **prev_tail = tail;
             tail =
                 render_glyph(state, &info->image->bm, info->x, info->y, info->c[0],
                              0, 1000000, tail, IMAGE_TYPE_CHARACTER, info->image);
+            *tail = NULL;
+            for (ASS_Image *img = *prev_tail; img; img = img->next)
+                ((ASS_ImagePriv *) img)->base_color = info->base_c[0];
+        }
     }
 
     *tail = 0;
@@ -1327,6 +1350,9 @@ init_render_context(RenderContext *state, ASS_Event *event)
     state->effect_timing = 0;
     state->effect_skip_timing = 0;
     state->reset_effect = false;
+    state->event_cache_kind = EVENT_CACHE_STATIC;
+    state->fade_a1 = state->fade_a2 = state->fade_a3 = 0;
+    state->fade_t1 = state->fade_t2 = state->fade_t3 = state->fade_t4 = 0;
 
     ass_apply_transition_effects(state);
     state->explicit = state->evt_type != EVENT_NORMAL ||
@@ -2696,6 +2722,7 @@ static void render_and_combine_glyphs(RenderContext *state,
                 current_info = &combined_info[nb_bitmaps];
 
                 memcpy(&current_info->c, &info->c, sizeof(info->c));
+                memcpy(&current_info->base_c, &info->c, sizeof(info->c));
                 for (int i = 0; i < 4; i++)
                     ass_apply_fade(&current_info->c[i], info->fade);
 
@@ -3066,6 +3093,396 @@ static void add_background(RenderContext *state, EventImages *event_images)
     }
 }
 
+#define EVENT_CACHE_MAX_IMGS 64
+
+typedef struct {
+    CompositeHashValue *source;
+    unsigned char *bitmap;
+    int w, h, stride, dst_x, dst_y;
+    uint32_t color;
+    uint32_t base_color;
+    unsigned type;
+} CachedEventImg;
+
+typedef struct event_render_cache_entry {
+    uint64_t key_hash;
+    uint64_t style_fp;
+    uint64_t text_hash;
+    uint64_t text_head;
+    uint64_t text_tail;
+    uint64_t effect_hash;
+    size_t text_len;
+    size_t effect_len;
+    long long start;
+    long long duration;
+    int margin_l, margin_r, margin_v;
+    int top, height, left, width;
+    int detect_collisions, shift_direction;
+    uint8_t kind;
+    uint8_t cached_fade_zero;
+    int32_t fade_a1, fade_a2, fade_a3;
+    int32_t fade_t1, fade_t2, fade_t3, fade_t4;
+    int n_imgs;
+    CachedEventImg *imgs;
+} EventRenderCacheEntry;
+
+typedef struct {
+    uint64_t key_hash;
+    uint64_t style_fp;
+    uint64_t text_hash;
+    uint64_t text_head;
+    uint64_t text_tail;
+    uint64_t effect_hash;
+    size_t text_len;
+    size_t effect_len;
+    long long start;
+    long long duration;
+    int margin_l, margin_r, margin_v;
+} EventCacheKey;
+
+static inline uint64_t ec_mix64(uint64_t h, uint64_t v)
+{
+    return wyhash64(h ^ 0x9e3779b97f4a7c15ULL, v);
+}
+
+static inline uint64_t ec_mix_double(uint64_t h, double d)
+{
+    uint64_t bits;
+    memcpy(&bits, &d, sizeof(bits));
+    return ec_mix64(h, bits);
+}
+
+static inline uint64_t ec_hash_cstr(uint64_t h, const char *s)
+{
+    if (!s)
+        return ec_mix64(h, 0xdeadbeefULL);
+    size_t len = strlen(s);
+    return ec_mix64(h, wyhash(s, len, len ^ 0x517cc1b727220a95ULL, _wyp));
+}
+
+static void event_cache_entry_release(EventRenderCacheEntry *e)
+{
+    if (!e->kind)
+        return;
+    for (int i = 0; i < e->n_imgs; i++)
+        ass_cache_dec_ref(e->imgs[i].source);
+    free(e->imgs);
+    e->imgs = NULL;
+    e->n_imgs = 0;
+    e->kind = EVENT_CACHE_NONE;
+}
+
+void ass_event_cache_clear(ASS_Renderer *priv)
+{
+    if (!priv || !priv->event_cache)
+        return;
+    for (int i = 0; i < EVENT_RENDER_CACHE_SIZE; i++)
+        event_cache_entry_release(&priv->event_cache[i]);
+}
+
+static uint64_t compute_frame_state_hash(ASS_Renderer *priv, ASS_Track *track)
+{
+    uint64_t h = 0xb3e46a540bd36cd4ULL;
+    h = ec_mix64(h, (uint64_t) (uint32_t) priv->render_id);
+    h = ec_mix64(h, (uint64_t) priv->num_emfonts);
+    h = ec_mix64(h, (uint64_t) ass_fontselect_epoch(priv->fontselect));
+    h = ec_mix64(h, (uint64_t) priv->settings.shaper);
+    h = ec_mix64(h, (uint64_t) priv->settings.use_margins);
+    h = ec_mix_double(h, priv->settings.line_spacing);
+    h = ec_mix_double(h, priv->par_scale_x);
+    h = ec_mix64(h, (uint64_t) track->PlayResX);
+    h = ec_mix64(h, (uint64_t) track->PlayResY);
+    h = ec_mix64(h, (uint64_t) track->LayoutResX);
+    h = ec_mix64(h, (uint64_t) track->LayoutResY);
+    h = ec_mix_double(h, track->Timer);
+    h = ec_mix64(h, (uint64_t) track->WrapStyle);
+    h = ec_mix64(h, (uint64_t) track->ScaledBorderAndShadow);
+    h = ec_mix64(h, (uint64_t) track->Kerning);
+    h = ec_mix64(h, (uint64_t) track->track_type);
+    h = ec_mix64(h, (uint64_t) track->default_style);
+    h = ec_mix64(h, (uint64_t) track->YCbCrMatrix);
+    h = ec_mix64(h, (uint64_t) track->parser_priv->feature_flags);
+    h = ec_hash_cstr(h, track->Language);
+    if (priv->library->style_overrides) {
+        for (char **p = priv->library->style_overrides; *p; p++)
+            h = ec_hash_cstr(h, *p);
+    }
+    return h;
+}
+
+static uint64_t get_style_fingerprint(ASS_Renderer *priv, int sid)
+{
+    if (sid >= priv->style_fp_cap) {
+        int cap = priv->style_fp_cap ? priv->style_fp_cap : 16;
+        while (cap <= sid)
+            cap *= 2;
+        uint64_t *fp = ass_realloc_array(priv->style_fp, cap, sizeof(*fp));
+        if (!fp)
+            return 0;
+        priv->style_fp = fp;
+        uint64_t *fr = ass_realloc_array(priv->style_fp_frame, cap, sizeof(*fr));
+        if (!fr)
+            return 0;
+        memset(fr + priv->style_fp_cap, 0,
+               (size_t) (cap - priv->style_fp_cap) * sizeof(*fr));
+        priv->style_fp_frame = fr;
+        priv->style_fp_cap = cap;
+    }
+    if (priv->style_fp_frame[sid] == priv->frame_seq)
+        return priv->style_fp[sid];
+
+    const ASS_Style *s = &priv->track->styles[sid];
+    uint64_t h = 0x243f6a8885a308d3ULL;
+    h = ec_hash_cstr(h, s->Name);
+    h = ec_hash_cstr(h, s->FontName);
+    h = ec_mix_double(h, s->FontSize);
+    h = ec_mix64(h, ((uint64_t) s->PrimaryColour << 32) | s->SecondaryColour);
+    h = ec_mix64(h, ((uint64_t) s->OutlineColour << 32) | s->BackColour);
+    h = ec_mix64(h, ((uint64_t) (uint32_t) s->Bold << 32) | (uint32_t) s->Italic);
+    h = ec_mix64(h, ((uint64_t) (uint32_t) s->Underline << 32) | (uint32_t) s->StrikeOut);
+    h = ec_mix_double(h, s->ScaleX);
+    h = ec_mix_double(h, s->ScaleY);
+    h = ec_mix_double(h, s->Spacing);
+    h = ec_mix_double(h, s->Angle);
+    h = ec_mix64(h, ((uint64_t) (uint32_t) s->BorderStyle << 32) | (uint32_t) s->Alignment);
+    h = ec_mix_double(h, s->Outline);
+    h = ec_mix_double(h, s->Shadow);
+    h = ec_mix64(h, ((uint64_t) (uint32_t) s->MarginL << 32) | (uint32_t) s->MarginR);
+    h = ec_mix64(h, ((uint64_t) (uint32_t) s->MarginV << 32) | (uint32_t) s->Encoding);
+    h = ec_mix64(h, ((uint64_t) (uint32_t) s->treat_fontname_as_pattern << 32) | (uint32_t) s->Justify);
+    h = ec_mix_double(h, s->Blur);
+    if (!h)
+        h = 1;
+
+    priv->style_fp[sid] = h;
+    priv->style_fp_frame[sid] = priv->frame_seq;
+    return h;
+}
+
+static inline uint64_t read_u64_edge(const char *s, size_t len, bool tail)
+{
+    uint64_t v = 0;
+    if (!len)
+        return 0;
+    size_t n = len < 8 ? len : 8;
+    const char *p = tail ? (s + len - n) : s;
+    memcpy(&v, p, n);
+    return v;
+}
+
+static void compute_event_cache_key(ASS_Renderer *priv, const ASS_Event *event,
+                                    uint64_t style_fp, EventCacheKey *key)
+{
+    const char *text = event->Text;
+    size_t text_len = strlen(text);
+    uint64_t text_hash = wyhash(text, text_len, 0x13198a2e03707344ULL, _wyp);
+    uint64_t text_head = read_u64_edge(text, text_len, false);
+    uint64_t text_tail = read_u64_edge(text, text_len, true);
+
+    size_t effect_len = event->Effect ? strlen(event->Effect) : 0;
+    uint64_t effect_hash = effect_len ?
+        wyhash(event->Effect, effect_len, 0xa4093822299f31d0ULL, _wyp) : 0;
+
+    uint64_t h = style_fp;
+    h = ec_mix64(h, text_hash);
+    h = ec_mix64(h, (uint64_t) text_len);
+    h = ec_mix64(h, effect_hash);
+    h = ec_mix64(h, ((uint64_t) (uint32_t) event->MarginL << 32) | (uint32_t) event->MarginR);
+    h = ec_mix64(h, (uint64_t) (uint32_t) event->MarginV);
+    h = ec_mix64(h, (uint64_t) event->Start);
+    h = ec_mix64(h, (uint64_t) event->Duration);
+
+    key->key_hash = h;
+    key->style_fp = style_fp;
+    key->text_hash = text_hash;
+    key->text_head = text_head;
+    key->text_tail = text_tail;
+    key->effect_hash = effect_hash;
+    key->text_len = text_len;
+    key->effect_len = effect_len;
+    key->start = event->Start;
+    key->duration = event->Duration;
+    key->margin_l = event->MarginL;
+    key->margin_r = event->MarginR;
+    key->margin_v = event->MarginV;
+}
+
+static inline bool event_cache_key_matches(const EventRenderCacheEntry *e,
+                                           const EventCacheKey *k)
+{
+    return e->kind != EVENT_CACHE_NONE &&
+           e->key_hash == k->key_hash &&
+           e->style_fp == k->style_fp &&
+           e->text_hash == k->text_hash &&
+           e->text_len == k->text_len &&
+           e->text_head == k->text_head &&
+           e->text_tail == k->text_tail &&
+           e->effect_hash == k->effect_hash &&
+           e->effect_len == k->effect_len &&
+           e->start == k->start &&
+           e->duration == k->duration &&
+           e->margin_l == k->margin_l &&
+           e->margin_r == k->margin_r &&
+           e->margin_v == k->margin_v;
+}
+
+static ASS_Image *ass_free_image(ASS_Renderer *render_priv, ASS_Image *img);
+
+static bool event_cache_replay(ASS_Renderer *priv, ASS_Event *event,
+                               const EventCacheKey *k,
+                               EventImages *event_images)
+{
+    if (!priv->event_cache)
+        return false;
+
+    unsigned base = ((unsigned) k->key_hash & (EVENT_RENDER_CACHE_SIZE - 1)) & ~3u;
+    EventRenderCacheEntry *e = NULL;
+    for (unsigned w = 0; w < 4; w++) {
+        if (event_cache_key_matches(&priv->event_cache[base + w], k)) {
+            e = &priv->event_cache[base + w];
+            break;
+        }
+    }
+    if (!e)
+        return false;
+
+    int fade = 0;
+    bool is_fad = (e->kind == EVENT_CACHE_FAD_ONLY);
+    if (is_fad) {
+        fade = ass_interpolate_alpha(priv->time - event->Start,
+                                     e->fade_t1, e->fade_t2,
+                                     e->fade_t3, e->fade_t4,
+                                     e->fade_a1, e->fade_a2, e->fade_a3);
+        if ((fade == 0) != (e->cached_fade_zero != 0))
+            return false;
+    }
+
+    ASS_Image *head = NULL;
+    ASS_Image **tail = &head;
+    for (int i = 0; i < e->n_imgs; i++) {
+        const CachedEventImg *ci = &e->imgs[i];
+        uint32_t clr = ci->color;
+        if (is_fad) {
+            clr = ci->base_color;
+            ass_apply_fade(&clr, fade);
+        }
+        ASS_Image *img = my_draw_bitmap(priv, ci->bitmap, ci->w, ci->h,
+                                        ci->stride, ci->dst_x, ci->dst_y,
+                                        clr, ci->type, ci->source);
+        if (!img) {
+            while (head)
+                head = ass_free_image(priv, head);
+            return false;
+        }
+        *tail = img;
+        tail = &img->next;
+    }
+
+    event_images->imgs = head;
+    event_images->top = e->top;
+    event_images->height = e->height;
+    event_images->left = e->left;
+    event_images->width = e->width;
+    event_images->detect_collisions = e->detect_collisions;
+    event_images->shift_direction = e->shift_direction;
+    event_images->event = event;
+    return true;
+}
+
+static void event_cache_store(ASS_Renderer *priv, const EventCacheKey *k,
+                              const RenderContext *state,
+                              const EventImages *event_images)
+{
+    // Verify all images are backed by cache-managed composites (not custom
+    // vector-clip or BorderStyle=4 buffers) and count them.
+    int n_imgs = 0;
+    for (ASS_Image *img = event_images->imgs; img; img = img->next) {
+        ASS_ImagePriv *ip = (ASS_ImagePriv *) img;
+        if (!ip->source || ip->buffer)
+            return;
+        if (++n_imgs > EVENT_CACHE_MAX_IMGS)
+            return;
+    }
+
+    if (!priv->event_cache) {
+        priv->event_cache = calloc(EVENT_RENDER_CACHE_SIZE,
+                                   sizeof(*priv->event_cache));
+        if (!priv->event_cache)
+            return;
+    }
+
+    CachedEventImg *imgs = NULL;
+    if (n_imgs > 0) {
+        imgs = malloc((size_t) n_imgs * sizeof(*imgs));
+        if (!imgs)
+            return;
+        int idx = 0;
+        for (ASS_Image *img = event_images->imgs; img; img = img->next) {
+            ASS_ImagePriv *ip = (ASS_ImagePriv *) img;
+            ass_cache_inc_ref(ip->source);
+            imgs[idx++] = (CachedEventImg) {
+                .source = ip->source,
+                .bitmap = img->bitmap,
+                .w = img->w,
+                .h = img->h,
+                .stride = img->stride,
+                .dst_x = img->dst_x,
+                .dst_y = img->dst_y,
+                .color = img->color,
+                .base_color = ip->base_color,
+                .type = img->type,
+            };
+        }
+    }
+
+    unsigned base = ((unsigned) k->key_hash & (EVENT_RENDER_CACHE_SIZE - 1)) & ~3u;
+    EventRenderCacheEntry *dst = NULL;
+    EventRenderCacheEntry *empty = NULL;
+    for (unsigned w = 0; w < 4; w++) {
+        EventRenderCacheEntry *cand = &priv->event_cache[base + w];
+        if (event_cache_key_matches(cand, k)) {
+            dst = cand;
+            break;
+        }
+        if (!empty && cand->kind == EVENT_CACHE_NONE)
+            empty = cand;
+    }
+    if (!dst)
+        dst = empty ? empty : &priv->event_cache[base + (priv->event_cache_evict++ & 3u)];
+
+    event_cache_entry_release(dst);
+    dst->key_hash = k->key_hash;
+    dst->style_fp = k->style_fp;
+    dst->text_hash = k->text_hash;
+    dst->text_head = k->text_head;
+    dst->text_tail = k->text_tail;
+    dst->effect_hash = k->effect_hash;
+    dst->text_len = k->text_len;
+    dst->effect_len = k->effect_len;
+    dst->start = k->start;
+    dst->duration = k->duration;
+    dst->margin_l = k->margin_l;
+    dst->margin_r = k->margin_r;
+    dst->margin_v = k->margin_v;
+    dst->top = event_images->top;
+    dst->height = event_images->height;
+    dst->left = event_images->left;
+    dst->width = event_images->width;
+    dst->detect_collisions = event_images->detect_collisions;
+    dst->shift_direction = event_images->shift_direction;
+    dst->kind = state->event_cache_kind;
+    dst->cached_fade_zero = (state->fade == 0);
+    dst->fade_a1 = state->fade_a1;
+    dst->fade_a2 = state->fade_a2;
+    dst->fade_a3 = state->fade_a3;
+    dst->fade_t1 = state->fade_t1;
+    dst->fade_t2 = state->fade_t2;
+    dst->fade_t3 = state->fade_t3;
+    dst->fade_t4 = state->fade_t4;
+    dst->n_imgs = n_imgs;
+    dst->imgs = imgs;
+}
+
 /**
  * \brief Main ass rendering function, glues everything together
  * \param event event to render
@@ -3077,13 +3494,27 @@ ass_render_event(RenderContext *state, ASS_Event *event,
                  EventImages *event_images)
 {
     ASS_Renderer *render_priv = state->renderer;
-    if (event->Style >= render_priv->track->n_styles) {
+    if (event->Style < 0 || event->Style >= render_priv->track->n_styles) {
         ass_msg(render_priv->library, MSGL_WARN, "No style found");
         return false;
     }
     if (!event->Text) {
         ass_msg(render_priv->library, MSGL_WARN, "Empty event");
         return false;
+    }
+
+    EventCacheKey cache_key = {0};
+    bool can_use_cache = !render_priv->glyph_run_callback &&
+                         render_priv->cache.composite_max_size >= MEGABYTE;
+    if (can_use_cache) {
+        uint64_t style_fp = get_style_fingerprint(render_priv, event->Style);
+        if (style_fp) {
+            compute_event_cache_key(render_priv, event, style_fp, &cache_key);
+            if (event_cache_replay(render_priv, event, &cache_key, event_images))
+                return true;
+        } else {
+            can_use_cache = false;
+        }
     }
 
     free_render_context(state);
@@ -3320,10 +3751,19 @@ ass_render_event(RenderContext *state, ASS_Event *event,
     event_images->detect_collisions = state->detect_collisions;
     event_images->shift_direction = (valign == VALIGN_SUB) ? -1 : 1;
     event_images->event = event;
+    unsigned prev_batch_events = render_priv->batch ? render_priv->batch->n_events : 0;
     render_event_bitmaps(state, event_images);
 
     if (state->border_style == 4)
         add_background(state, event_images);
+
+    bool batch_deferred = render_priv->batch &&
+                          render_priv->batch->n_events > prev_batch_events;
+    if (can_use_cache && !batch_deferred &&
+        state->event_cache_kind != EVENT_CACHE_NONE &&
+        !(state->evt_type & (EVENT_HSCROLL | EVENT_VSCROLL))) {
+        event_cache_store(render_priv, &cache_key, state, event_images);
+    }
 
     ass_shaper_cleanup(state->shaper, text_info);
     free_render_context(state);
@@ -3336,6 +3776,8 @@ ass_render_event(RenderContext *state, ASS_Event *event,
  */
 static void check_cache_limits(ASS_Renderer *priv, CacheStore *cache)
 {
+    if (ass_cache_size(cache->composite_cache) > cache->composite_max_size)
+        ass_event_cache_clear(priv);
     ass_cache_cut(cache->composite_cache, cache->composite_max_size);
     ass_cache_cut(cache->bitmap_cache, cache->bitmap_max_size);
     ass_cache_cut(cache->outline_cache, cache->glyph_max);
@@ -3407,6 +3849,14 @@ ass_start_frame(ASS_Renderer *render_priv, ASS_Track *track,
             par = 1.0;
     }
     render_priv->par_scale_x = par;
+
+    render_priv->frame_seq++;
+    uint64_t state_hash = compute_frame_state_hash(render_priv, track);
+    if (state_hash != render_priv->event_cache_state_hash) {
+        ass_event_cache_clear(render_priv);
+        render_priv->event_cache_state_hash = state_hash;
+    }
+    render_priv->frame_state_hash = state_hash;
 
     render_priv->prev_images_root = render_priv->images_root;
     render_priv->images_root = NULL;
@@ -3946,8 +4396,28 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
 
     ASS_Image *images = finish_frame(priv, cnt, COLLISIONS_TRACKED, detect_change);
 
-    if (track->parser_priv->prune_delay >= 0)
-        ass_prune_events(track, now - track->parser_priv->prune_delay);
+    if (track->parser_priv->prune_delay >= 0) {
+        long long deadline = now - track->parser_priv->prune_delay;
+        if (deadline > parser_priv->prune_next_ts) {
+            if (track->n_events < 256) {
+                ass_prune_events(track, deadline);
+            } else {
+                int expired_block_events = 0;
+                if (parser_priv->event_blocks_valid == track->n_events) {
+                    int n_blocks = track->n_events >> EVENT_BLOCK_SHIFT;
+                    int b = 0;
+                    while (b < n_blocks && parser_priv->event_block_end[b] < deadline)
+                        b++;
+                    expired_block_events = b << EVENT_BLOCK_SHIFT;
+                }
+                int batch_threshold = FFMAX(64, track->n_events >> 5);
+                if (expired_block_events >= batch_threshold ||
+                    ++parser_priv->prune_deferred >= 64) {
+                    ass_prune_events(track, deadline);
+                }
+            }
+        }
+    }
 
     return images;
 }

@@ -580,6 +580,11 @@ void ass_cache_dec_ref(void *value)
     destroy_item(item->desc, item);
 }
 
+size_t ass_cache_size(const Cache *cache)
+{
+    return cache ? cache->cache_size : 0;
+}
+
 void ass_cache_cut(Cache *cache, size_t max_size)
 {
     if (cache->cache_size <= max_size)
