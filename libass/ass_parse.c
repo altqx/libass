@@ -566,11 +566,12 @@ typedef struct {
 } TagCompiler;
 
 static void exec_tags(RenderContext *state, char *base, const TagToken *tok,
-                      const TagToken *end, TagExecState *x);
+                      const TagToken *end, TagExecState *x,
+                      TagsHashValue *cached_tags);
 
 static void flush_tags(TagCompiler *c)
 {
-    exec_tags(c->state, c->start, c->tokens, c->tokens + c->count, &c->exec);
+    exec_tags(c->state, c->start, c->tokens, c->tokens + c->count, &c->exec, NULL);
     c->count = 0;
 }
 
@@ -949,18 +950,12 @@ static size_t build_tags(TagToken *tokens, size_t capacity,
 // Blocks whose text or tokens are larger than this are not cached, so that
 // a single block cannot take up a large part of the cache. They are compiled
 // and applied in pieces every time instead, as when caching fails.
-#define MAX_CACHED_TAGS_SIZE (TAGS_CACHE_MAX_SIZE / 64)
-#define MAX_CACHED_TAGS_COUNT (MAX_CACHED_TAGS_SIZE / sizeof(TagToken))
+#define MAX_CACHED_TAGS_SIZE (TAGS_CACHE_MAX_SIZE / 4)
+#define MAX_CACHED_TAGS_COUNT (TAGS_CACHE_MAX_SIZE / 64 / sizeof(TagToken))
 
 static bool is_cacheable(char *start, char *end)
 {
-    size_t len = end - start;
-    if (len >= MAX_CACHED_TAGS_SIZE)
-        return false;
-    // count_tags() is at most 1.5 times the length,
-    // so only long blocks need to be counted.
-    return len <= MAX_CACHED_TAGS_COUNT / 2 ||
-           count_tags(start, end) <= MAX_CACHED_TAGS_COUNT;
+    return (size_t) (end - start) < MAX_CACHED_TAGS_SIZE;
 }
 
 // Compile a {...} block for the tag cache. The key holds a copy of the block.
@@ -972,7 +967,17 @@ size_t ass_tags_construct(void *key, void *value, void *priv)
     char *end = start + k->text.len - 1;
     size_t size = sizeof(TagsHashKey) + sizeof(TagsHashValue) + k->text.len + 1;
 
+    v->clip_outline = NULL;
+    v->clip_offset = 0;
+    v->clip_len = 0;
+
     size_t capacity = count_tags(start, end);
+    if (capacity > MAX_CACHED_TAGS_COUNT) {
+        v->tokens = NULL;
+        v->valid = false;
+        v->count = 0;
+        return size;
+    }
     TagToken stack_buf[TAG_CHUNK_SIZE];
     TagToken *tmp = capacity <= TAG_CHUNK_SIZE ? stack_buf
                     : ass_realloc_array(NULL, capacity, sizeof(TagToken));
@@ -1056,7 +1061,8 @@ static inline void push_color_anim_op(RenderContext *state, uint8_t op,
 }
 
 static void exec_tags(RenderContext *state, char *base, const TagToken *tok,
-                      const TagToken *end, TagExecState *x)
+                      const TagToken *end, TagExecState *x,
+                      TagsHashValue *cached_tags)
 {
     ASS_Renderer *render_priv = state->renderer;
     double pwr = x->pwr;
@@ -1144,6 +1150,28 @@ static void exec_tags(RenderContext *state, char *base, const TagToken *tok,
                 state->clip_drawing_text.len = tok->v.str.len;
                 state->clip_drawing_scale = tok->v.str.scale;
                 state->clip_drawing_mode = tok->index;
+                if (cached_tags) {
+                    if (cached_tags->clip_outline &&
+                        cached_tags->clip_offset == tok->v.str.offset &&
+                        cached_tags->clip_len == tok->v.str.len) {
+                        ass_cache_inc_ref(cached_tags->clip_outline);
+                        state->clip_drawing_outline = cached_tags->clip_outline;
+                    } else if (!cached_tags->clip_outline) {
+                        OutlineHashKey ol_key;
+                        ol_key.type = OUTLINE_DRAWING;
+                        ol_key.u.drawing.text = state->clip_drawing_text;
+                        OutlineHashValue *ol = ass_cache_get(
+                            render_priv->cache.outline_cache, &ol_key, render_priv);
+                        if (ol) {
+                            ass_cache_inc_ref(ol);
+                            cached_tags->clip_outline = ol;
+                            cached_tags->clip_offset = tok->v.str.offset;
+                            cached_tags->clip_len = tok->v.str.len;
+                            ass_cache_inc_ref(ol);
+                            state->clip_drawing_outline = ol;
+                        }
+                    }
+                }
             }
             break;
         case TAG_BLUR:
@@ -1647,7 +1675,7 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end)
         bool hit = val && val->valid;
         if (hit) {
             TagExecState x = { .pwr = 1. };
-            exec_tags(state, p, val->tokens, val->tokens + val->count, &x);
+            exec_tags(state, p, val->tokens, val->tokens + val->count, &x, val);
         }
         // Unlike the other caches, this is limited after every block,
         // so that a frame with many different blocks cannot exceed it.

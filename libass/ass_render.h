@@ -305,6 +305,7 @@ struct render_context {
     double shadow_y;
     double pbo;                 // drawing baseline offset
     ASS_StringView clip_drawing_text;
+    OutlineHashValue *clip_drawing_outline;
 
     // used to store RenderContext.style when doing selective style overrides
     ASS_Style override_style_temp_storage;
@@ -409,6 +410,8 @@ struct ass_renderer {
 
     EventImages *eimg;          // temporary buffer for sorting rendered events
     int eimg_size;              // allocated buffer size
+    int *active_eids;           // scratch buffer for sorted active event ids
+    int active_eids_cap;        // allocated buffer size
     Rect *collision_scratch;    // temporary buffer for collision placement
     int collision_scratch_size; // allocated buffer size
     ASS_ImagePriv *image_pool;  // released image nodes, linked via result.next;

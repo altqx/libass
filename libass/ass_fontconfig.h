@@ -27,6 +27,7 @@
 ASS_FontProvider *
 ass_fontconfig_add_provider(ASS_Library *lib, ASS_FontSelector *selector,
                             const char *config, FT_Library ftlib);
+bool ass_fontconfig_update_provider(ASS_FontProvider *provider);
 
 #endif
 

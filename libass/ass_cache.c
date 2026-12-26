@@ -39,12 +39,42 @@
 #define WYHASH_32BIT_MUM 1
 #endif
 #include "wyhash.h"
+#ifdef __wasm_simd128__
+#include <wasm_simd128.h>
+#endif
 
 // With wyhash any arbitrary 64 bit value will suffice
 #define ASS_HASH_INIT 0xb3e46a540bd36cd4ULL
 
 static inline ass_hashcode ass_hash_buf(const void *buf, size_t len, ass_hashcode hval)
 {
+#ifdef __wasm_simd128__
+    if (len >= 128) {
+        const unsigned char *p = (const unsigned char *) buf;
+        size_t orig_len = len;
+        const v128_t k0 = wasm_i64x2_make(0x9e3779b97f4a7c15ULL, 0xbf58476d1ce4e5b9ULL);
+        const v128_t k1 = wasm_i64x2_make(0x94d049bb133111ebULL, 0x2545f4914f6cdd1dULL);
+        v128_t s0 = wasm_i64x2_make(hval, hval ^ 0xa0761d6478bd642fULL);
+        v128_t s1 = wasm_i64x2_make(hval ^ 0xe7037ed1a0b428dbULL, hval ^ 0x8ebc6af09c88c6e3ULL);
+        v128_t s2 = wasm_i64x2_make(hval ^ 0x589965cc75374cc3ULL, hval ^ 0x1d8e4e27c47d124fULL);
+        v128_t s3 = wasm_i64x2_make(hval ^ 0xeb44accab455d165ULL, hval ^ 0x3c79ac492ba7b653ULL);
+        while (len >= 64) {
+            s0 = wasm_i64x2_mul(wasm_v128_xor(s0, wasm_v128_load(p +  0)), k0);
+            s1 = wasm_i64x2_mul(wasm_v128_xor(s1, wasm_v128_load(p + 16)), k1);
+            s2 = wasm_i64x2_mul(wasm_v128_xor(s2, wasm_v128_load(p + 32)), k0);
+            s3 = wasm_i64x2_mul(wasm_v128_xor(s3, wasm_v128_load(p + 48)), k1);
+            p += 64;
+            len -= 64;
+        }
+        v128_t acc = wasm_v128_xor(wasm_v128_xor(s0, s1), wasm_v128_xor(s2, s3));
+        uint64_t lo = (uint64_t) wasm_i64x2_extract_lane(acc, 0);
+        uint64_t hi = (uint64_t) wasm_i64x2_extract_lane(acc, 1);
+        hval = _wymix(lo ^ _wyp[0] ^ (uint64_t) orig_len, hi ^ _wyp[1]);
+        if (len)
+            hval = wyhash(p, len, hval, _wyp);
+        return hval;
+    }
+#endif
     return wyhash(buf, len, hval, _wyp);
 }
 
@@ -116,13 +146,23 @@ const CacheDesc bitmap_cache_desc = {
 };
 
 
+#define BITMAP_REF_PACKED \
+    (sizeof(ASS_Vector) == 2 * sizeof(int32_t) && \
+     sizeof(BitmapRef) == 2 * sizeof(Bitmap *) + 2 * sizeof(ASS_Vector))
+
 // composite cache
 static ass_hashcode composite_hash(void *key, ass_hashcode hval)
 {
     CompositeHashKey *k = key;
     hval = filter_hash(&k->filter, hval);
-    for (size_t i = 0; i < k->bitmap_count; i++)
-        hval = bitmap_ref_hash(&k->bitmaps[i], hval);
+    if (k->bitmap_count) {
+        if (BITMAP_REF_PACKED) {
+            hval = ass_hash_buf(k->bitmaps, k->bitmap_count * sizeof(BitmapRef), hval);
+        } else {
+            for (size_t i = 0; i < k->bitmap_count; i++)
+                hval = bitmap_ref_hash(&k->bitmaps[i], hval);
+        }
+    }
     return hval;
 }
 
@@ -134,6 +174,10 @@ static bool composite_compare(void *a, void *b)
         return false;
     if (ak->bitmap_count != bk->bitmap_count)
         return false;
+    if (!ak->bitmap_count)
+        return true;
+    if (BITMAP_REF_PACKED)
+        return memcmp(ak->bitmaps, bk->bitmaps, ak->bitmap_count * sizeof(BitmapRef)) == 0;
     for (size_t i = 0; i < ak->bitmap_count; i++)
         if (!bitmap_ref_compare(&ak->bitmaps[i], &bk->bitmaps[i]))
             return false;
@@ -287,6 +331,7 @@ static void tags_destruct(void *key, void *value)
 {
     TagsHashKey *k = key;
     TagsHashValue *v = value;
+    ass_cache_dec_ref(v->clip_outline);
     free(v->tokens);
     free((char *) k->text.str);
 }
@@ -375,6 +420,7 @@ typedef struct cache_item {
     struct cache_item *queue_next, **queue_prev;
     size_t size, ref_count;
     uint64_t id;
+    ass_hashcode hash;
 } CacheItem;
 
 struct cache {
@@ -433,11 +479,9 @@ static inline void link_item(CacheItem **bucketptr, CacheItem *item)
 }
 
 // Double the bucket count, keeping the current map on allocation failure.
-// Items stay in place; their keys are rehashed to find the new buckets.
+// Items stay in place; their stored hashes determine the new buckets.
 static void grow_map(Cache *cache)
 {
-    const CacheDesc *desc = cache->desc;
-    size_t key_offs = CACHE_ITEM_SIZE + align_cache(desc->value_size);
     size_t buckets = cache->bucket_mask + 1;
     if (buckets > SIZE_MAX / (2 * sizeof(CacheItem *)))
         return;
@@ -450,8 +494,7 @@ static void grow_map(Cache *cache)
         CacheItem *item = cache->map[i];
         while (item) {
             CacheItem *next = item->next;
-            ass_hashcode hash = desc->hash_func((char *) item + key_offs, ASS_HASH_INIT);
-            link_item(&map[hash & mask], item);
+            link_item(&map[item->hash & mask], item);
             item = next;
         }
     }
@@ -471,7 +514,7 @@ void *ass_cache_get(Cache *cache, void *key, void *priv)
     ass_hashcode hash = desc->hash_func(key, ASS_HASH_INIT);
     CacheItem *item = cache->map[hash & cache->bucket_mask];
     while (item) {
-        if (desc->compare_func(key, (char *) item + key_offs)) {
+        if (item->hash == hash && desc->compare_func(key, (char *) item + key_offs)) {
             assert(item->size);
             if (!item->queue_prev || item->queue_next) {
                 if (item->queue_prev) {
@@ -499,6 +542,7 @@ void *ass_cache_get(Cache *cache, void *key, void *priv)
     item->cache = cache;
     item->desc = desc;
     item->id = ++cache->last_id;
+    item->hash = hash;
     void *new_key = (char *) item + key_offs;
     if (!desc->key_move_func(new_key, key)) {
         free(item);

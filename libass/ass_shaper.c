@@ -361,7 +361,7 @@ get_glyph_variation(hb_font_t *font, void *font_data, hb_codepoint_t unicode,
     int face_index = metrics_priv->hash_key.face_index;
     FT_Face face = ass_font->faces[face_index];
 
-    *glyph = ass_font_index_magic_cached(face, ass_font->faces_arabic_charset[face_index], unicode);
+    *glyph = ass_font_index_magic_cached(ass_font, face_index, unicode);
     if (*glyph)
         *glyph = FT_Face_GetCharVariantIndex(face, *glyph, variation);
     if (!*glyph)
@@ -486,10 +486,26 @@ get_contour_point(hb_font_t *font, void *font_data, hb_codepoint_t glyph,
     return true;
 }
 
+#if FREETYPE_MAJOR > 2 || \
+    (FREETYPE_MAJOR == 2 && (FREETYPE_MINOR > 4 || (FREETYPE_MINOR == 4 && FREETYPE_PATCH >= 2)))
+static void ft_face_hb_destroy(void *data)
+{
+    FT_Done_Face((FT_Face) data);
+}
+#endif
+
 bool ass_create_hb_font(ASS_Font *font, int index)
 {
     FT_Face face = font->faces[index];
+#if FREETYPE_MAJOR > 2 || \
+    (FREETYPE_MAJOR == 2 && (FREETYPE_MINOR > 4 || (FREETYPE_MINOR == 4 && FREETYPE_PATCH >= 2)))
+    if (FT_Reference_Face(face))
+        return false;
+    hb_face_t *hb_face = hb_face_create_for_tables(get_reference_table, face,
+                                                   ft_face_hb_destroy);
+#else
     hb_face_t *hb_face = hb_face_create_for_tables(get_reference_table, face, NULL);
+#endif
     if (hb_face_is_immutable(hb_face))
         return false;
 

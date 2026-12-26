@@ -117,6 +117,9 @@ static bool render_context_init(RenderContext *state, ASS_Renderer *priv)
 
 static void render_context_done(RenderContext *state)
 {
+    ass_cache_dec_ref(state->clip_drawing_outline);
+    state->clip_drawing_outline = NULL;
+
     ass_rasterizer_done(&state->rasterizer);
     ass_blur_context_done(&state->blur_ctx);
 
@@ -226,17 +229,18 @@ void ass_renderer_done(ASS_Renderer *render_priv)
 
     ass_cache_done(render_priv->cache.composite_cache);
     ass_cache_done(render_priv->cache.bitmap_cache);
+    ass_cache_done(render_priv->cache.tags_cache);
     ass_cache_done(render_priv->cache.outline_cache);
     ass_cache_done(render_priv->cache.face_size_metrics_cache);
     ass_cache_done(render_priv->cache.metrics_cache);
     ass_cache_done(render_priv->cache.font_cache);
-    ass_cache_done(render_priv->cache.tags_cache);
 
     if (render_priv->fontselect)
         ass_fontselect_free(render_priv->fontselect);
     if (render_priv->ftlibrary)
         FT_Done_FreeType(render_priv->ftlibrary);
     free(render_priv->eimg);
+    free(render_priv->active_eids);
     free(render_priv->collision_scratch);
     ass_set_frame_dispatch(render_priv, NULL, NULL);
 
@@ -712,6 +716,8 @@ static bool quantize_transform(double m[3][3], ASS_Vector *pos,
     key->matrix_x.x = qm[0][0];  key->matrix_x.y = qm[0][1];
     key->matrix_y.x = qm[1][0];  key->matrix_y.y = qm[1][1];
     key->matrix_z.x = qm[2][0];  key->matrix_z.y = qm[2][1];
+    key->clip_min.x = key->clip_min.y = 0;
+    key->clip_max.x = key->clip_max.y = 0;
     return true;
 }
 
@@ -764,6 +770,9 @@ typedef struct {
     const uint8_t *src, *mask;
     int dst_stride, src_stride, mask_stride;
     int w, h;
+    bool inverse;
+    size_t copy_bytes;
+    int aleft, atop;
 } ClipJob;
 
 typedef struct {
@@ -773,16 +782,23 @@ typedef struct {
 } CompositeJob;
 
 typedef struct {
+    BitmapHashKey *key;
+    Bitmap *value;
+    bool done;
+} BitmapJob;
+
+typedef struct {
     ImageContext context;
     int event_index;
 } PendingEvent;
 
 enum {
-    RUN_BATCH_CAPACITY = 64,
-    CLIP_BATCH_CAPACITY = 96,
+    RUN_BATCH_CAPACITY = 512,
+    BITMAP_BATCH_CAPACITY = 2048,
+    CLIP_BATCH_CAPACITY = 256,
     COMPOSITE_WORKERS = 8,
     CLIP_REUSE_LOOKAHEAD = 8,
-    CLIP_PARALLEL_MIN_PIXELS = 128 * 1024
+    CLIP_PARALLEL_MIN_PIXELS = 64 * 1024
 };
 
 typedef struct frame_batch {
@@ -798,22 +814,51 @@ typedef struct frame_batch {
     CombinedBitmapInfo runs[RUN_BATCH_CAPACITY];
     PendingEvent events[RUN_BATCH_CAPACITY];
     BlurContext blurs[COMPOSITE_WORKERS];
+    bool defer_bitmaps;
+    unsigned n_bitmaps, n_bitmap_chunks;
+    BitmapJob bitmaps[BITMAP_BATCH_CAPACITY];
+    RasterizerData rasterizers[COMPOSITE_WORKERS];
+    unsigned rasterizers_inited;
 } FrameBatch;
+
+static void frame_batch_done(FrameBatch *batch)
+{
+    if (!batch)
+        return;
+    for (unsigned i = 0; i < COMPOSITE_WORKERS; i++)
+        ass_blur_context_done(&batch->blurs[i]);
+    for (unsigned i = 0; i < batch->rasterizers_inited; i++)
+        ass_rasterizer_done(&batch->rasterizers[i]);
+    free(batch);
+}
 
 void ass_set_frame_dispatch(ASS_Renderer *priv, ASS_FrameDispatch dispatch,
                             void *opaque)
 {
     if (!dispatch) {
-        if (priv->batch) {
-            for (unsigned i = 0; i < COMPOSITE_WORKERS; i++)
-                ass_blur_context_done(&priv->batch->blurs[i]);
-            free(priv->batch);
-            priv->batch = NULL;
-        }
+        frame_batch_done(priv->batch);
+        priv->batch = NULL;
         return;
     }
-    if (!priv->batch)
+    if (!priv->batch) {
         priv->batch = calloc(1, sizeof(FrameBatch));
+        if (priv->batch) {
+            unsigned i = 0;
+            for (; i < COMPOSITE_WORKERS; i++) {
+                if (!ass_rasterizer_init(&priv->engine,
+                                         &priv->batch->rasterizers[i],
+                                         RASTERIZER_PRECISION))
+                    break;
+            }
+            if (i < COMPOSITE_WORKERS) {
+                for (unsigned j = 0; j < i; j++)
+                    ass_rasterizer_done(&priv->batch->rasterizers[j]);
+                priv->batch->rasterizers_inited = 0;
+            } else {
+                priv->batch->rasterizers_inited = COMPOSITE_WORKERS;
+            }
+        }
+    }
     if (priv->batch) {
         priv->batch->dispatch = dispatch;
         priv->batch->opaque = opaque;
@@ -825,9 +870,17 @@ static void run_clip(void *data, unsigned index)
 {
     const FrameBatch *batch = data;
     const ClipJob *job = &batch->clips[index];
-    ENGINE_CALL(batch->engine, mul_bitmaps, job->dst, job->dst_stride,
-                job->src, job->src_stride, job->mask, job->mask_stride,
-                job->w, job->h);
+    if (job->inverse) {
+        memcpy(job->dst, job->src, job->copy_bytes);
+        ENGINE_CALL(batch->engine, imul_bitmaps,
+                    job->dst + (ptrdiff_t) job->atop * job->dst_stride + job->aleft,
+                    job->dst_stride, job->mask, job->mask_stride,
+                    job->w, job->h);
+    } else {
+        ENGINE_CALL(batch->engine, mul_bitmaps, job->dst, job->dst_stride,
+                    job->src, job->src_stride, job->mask, job->mask_stride,
+                    job->w, job->h);
+    }
 }
 
 static void flush_clips(FrameBatch *batch)
@@ -843,16 +896,92 @@ static void flush_clips(FrameBatch *batch)
     batch->clip_pixels = 0;
 }
 
+static double restore_blur(int qblur);
+int ass_be_padding(int be);
+
+static inline int32_t floor_align(int32_t v, int32_t align)
+{
+    return v - (int32_t) ((uint32_t) v & (uint32_t) (align - 1));
+}
+
+static inline int32_t ceil_align(int32_t v, int32_t align)
+{
+    return floor_align(v + align - 1, align);
+}
+
 static void prepare_vector_clip(RenderContext *state, ImageContext *context)
 {
     if (!state->clip_drawing_text.str)
         return;
 
     ASS_Renderer *render_priv = state->renderer;
+    FrameBatch *batch = render_priv->batch;
 
-    OutlineHashKey ol_key;
-    ol_key.type = OUTLINE_DRAWING;
-    ol_key.u.drawing.text = state->clip_drawing_text;
+    // Compute target bbox of all visible event bitmaps intersected with screen
+    ASS_Rect target;
+    rectangle_reset(&target);
+    for (unsigned i = 0; i < context->n_bitmaps; i++) {
+        CombinedBitmapInfo *bi = &context->bitmaps[i];
+        CompositeHashValue *img = bi->image;
+        if (!img)
+            continue;
+        if (img->bm.buffer || img->bm_o.buffer || img->bm_s.buffer) {
+            if (img->bm.buffer)
+                rectangle_update(&target,
+                                 bi->x + img->bm.left, bi->y + img->bm.top,
+                                 bi->x + img->bm.left + img->bm.w,
+                                 bi->y + img->bm.top + img->bm.h);
+            if (img->bm_o.buffer)
+                rectangle_update(&target,
+                                 bi->x + img->bm_o.left, bi->y + img->bm_o.top,
+                                 bi->x + img->bm_o.left + img->bm_o.w,
+                                 bi->y + img->bm_o.top + img->bm_o.h);
+            if (img->bm_s.buffer)
+                rectangle_update(&target,
+                                 bi->x + img->bm_s.left, bi->y + img->bm_s.top,
+                                 bi->x + img->bm_s.left + img->bm_s.w,
+                                 bi->y + img->bm_s.top + img->bm_s.h);
+        } else if (batch && batch->n_composites > 0 && bi->bitmap_count > 0) {
+            // Deferred composite in FrameBatch: compute conservative bounds from bitmap_refs
+            int bord = ass_be_padding(bi->filter.be);
+            double r2x = restore_blur(bi->filter.blur_x);
+            double r2y = restore_blur(bi->filter.blur_y);
+            int bpad_x = bord + (r2x > 0.001 ? (int) ceil(sqrt(r2x) * 8.5) + 8 : 0);
+            int bpad_y = bord + (r2y > 0.001 ? (int) ceil(sqrt(r2y) * 8.5) + 8 : 0);
+            int sh_min_x = 0, sh_max_x = 0, sh_min_y = 0, sh_max_y = 0;
+            if (bi->filter.flags & FILTER_NONZERO_SHADOW) {
+                int sx = bi->filter.shadow.x >> 6;
+                int sy = bi->filter.shadow.y >> 6;
+                sh_min_x = FFMIN(0, sx - 1);
+                sh_max_x = FFMAX(0, sx + 1);
+                sh_min_y = FFMIN(0, sy - 1);
+                sh_max_y = FFMAX(0, sy + 1);
+            }
+            const BitmapRef *refs = state->text_info.bitmap_refs + bi->first_bitmap;
+            for (int j = 0; j < bi->bitmap_count; j++) {
+                if (refs[j].bm) {
+                    int x0 = bi->x + refs[j].pos.x + refs[j].bm->left - bpad_x + sh_min_x;
+                    int y0 = bi->y + refs[j].pos.y + refs[j].bm->top  - bpad_y + sh_min_y;
+                    int x1 = bi->x + refs[j].pos.x + refs[j].bm->left + refs[j].bm->w + bpad_x + sh_max_x;
+                    int y1 = bi->y + refs[j].pos.y + refs[j].bm->top  + refs[j].bm->h + bpad_y + sh_max_y;
+                    rectangle_update(&target, x0, y0, x1, y1);
+                }
+                if (refs[j].bm_o) {
+                    int x0 = bi->x + refs[j].pos_o.x + refs[j].bm_o->left - bpad_x + sh_min_x;
+                    int y0 = bi->y + refs[j].pos_o.y + refs[j].bm_o->top  - bpad_y + sh_min_y;
+                    int x1 = bi->x + refs[j].pos_o.x + refs[j].bm_o->left + refs[j].bm_o->w + bpad_x + sh_max_x;
+                    int y1 = bi->y + refs[j].pos_o.y + refs[j].bm_o->top  + refs[j].bm_o->h + bpad_y + sh_max_y;
+                    rectangle_update(&target, x0, y0, x1, y1);
+                }
+            }
+        }
+    }
+    target.x_min = FFMAX(target.x_min, 0);
+    target.y_min = FFMAX(target.y_min, 0);
+    target.x_max = FFMIN(target.x_max, render_priv->width);
+    target.y_max = FFMIN(target.y_max, render_priv->height);
+    if (target.x_min >= target.x_max || target.y_min >= target.y_max)
+        return;
 
     double m[3][3] = {{0}};
     int32_t scale_base = lshiftwrapi(1, state->clip_drawing_scale - 1);
@@ -866,10 +995,69 @@ static void prepare_vector_clip(RenderContext *state, ImageContext *context)
 
     ASS_Vector pos;
     BitmapHashKey key;
-    key.outline = ass_cache_get(render_priv->cache.outline_cache, &ol_key, render_priv);
-    if (!key.outline || !key.outline->valid ||
-            !quantize_transform(m, &pos, NULL, true, &key, NULL, NULL))
+    if (state->clip_drawing_outline) {
+        key.outline = state->clip_drawing_outline;
+    } else {
+        OutlineHashKey ol_key;
+        ol_key.type = OUTLINE_DRAWING;
+        ol_key.u.drawing.text = state->clip_drawing_text;
+        key.outline = ass_cache_get(render_priv->cache.outline_cache, &ol_key, render_priv);
+    }
+    if (!key.outline || !key.outline->valid)
         return;
+
+    const ASS_Rect *cb = &key.outline->cbox;
+    if (cb->x_min > cb->x_max || cb->y_min > cb->y_max) {
+        if (!state->clip_drawing_mode)
+            context->n_bitmaps = 0;
+        return;
+    }
+
+    double dclx0 = (cb->x_min * m[0][0] + m[0][2]) / 64.0;
+    double dcly0 = (cb->y_min * m[1][1] + m[1][2]) / 64.0;
+    double dclx1 = (cb->x_max * m[0][0] + m[0][2]) / 64.0;
+    double dcly1 = (cb->y_max * m[1][1] + m[1][2]) / 64.0;
+    bool finite_clip = dclx0 > -1e8 && dclx1 < 1e8 && dcly0 > -1e8 && dcly1 < 1e8;
+
+    int32_t clx0 = 0, cly0 = 0, clx1 = 0, cly1 = 0;
+    int32_t ix0 = target.x_min, iy0 = target.y_min;
+    int32_t ix1 = target.x_max, iy1 = target.y_max;
+    if (finite_clip) {
+        clx0 = (int32_t) floor(dclx0) - 2;
+        cly0 = (int32_t) floor(dcly0) - 2;
+        clx1 = (int32_t) ceil(dclx1) + 2;
+        cly1 = (int32_t) ceil(dcly1) + 2;
+
+        ix0 = FFMAX(clx0, target.x_min);
+        iy0 = FFMAX(cly0, target.y_min);
+        ix1 = FFMIN(clx1, target.x_max);
+        iy1 = FFMIN(cly1, target.y_max);
+
+        if (ix0 >= ix1 || iy0 >= iy1) {
+            if (!state->clip_drawing_mode)
+                context->n_bitmaps = 0;
+            return;
+        }
+    }
+
+    if (!quantize_transform(m, &pos, NULL, true, &key, NULL, NULL))
+        return;
+
+    // Rasterize only the 64px-snapped overlap window when the clip bbox is much
+    // larger than the actual subtitle target region (or non-finite).
+    bool use_window = !finite_clip;
+    if (finite_clip) {
+        int64_t clip_area = (int64_t) (clx1 - clx0) * (int64_t) (cly1 - cly0);
+        int64_t target_area = (int64_t) (ix1 - ix0) * (int64_t) (iy1 - iy0);
+        if (clip_area > 2 * target_area && clip_area > 128 * 128)
+            use_window = true;
+    }
+    if (use_window) {
+        key.clip_min.x = floor_align(ix0, 64) - pos.x;
+        key.clip_min.y = floor_align(iy0, 64) - pos.y;
+        key.clip_max.x = ceil_align(ix1, 64) - pos.x;
+        key.clip_max.y = ceil_align(iy1, 64) - pos.y;
+    }
 
     context->mask = ass_cache_get(render_priv->cache.bitmap_cache, &key, state);
     context->pos = pos;
@@ -966,10 +1154,32 @@ static void blend_vector_clip(ImageContext *state, ASS_Image *head)
                 break;
 
             // Blend together
-            memcpy(nbuffer, abuffer, ((ah - 1) * as) + aw);
-            ENGINE_CALL(&render_priv->engine, imul_bitmaps,
-                        nbuffer + atop * as + aleft, as,
-                        bbuffer + btop * bs + bleft, bs, w, h);
+            size_t copy_bytes = (size_t) (ah - 1) * as + aw;
+            FrameBatch *batch = render_priv->batch;
+            if (batch) {
+                batch->clips[batch->n_clips++] = (ClipJob) {
+                    .dst = nbuffer,
+                    .src = abuffer,
+                    .mask = bbuffer + btop * bs + bleft,
+                    .dst_stride = as,
+                    .src_stride = as,
+                    .mask_stride = bs,
+                    .w = w,
+                    .h = h,
+                    .inverse = true,
+                    .copy_bytes = copy_bytes,
+                    .aleft = aleft,
+                    .atop = atop,
+                };
+                batch->clip_pixels += (size_t) w * h;
+                if (batch->n_clips == CLIP_BATCH_CAPACITY)
+                    flush_clips(batch);
+            } else {
+                memcpy(nbuffer, abuffer, copy_bytes);
+                ENGINE_CALL(&render_priv->engine, imul_bitmaps,
+                            nbuffer + atop * as + aleft, as,
+                            bbuffer + btop * bs + bleft, bs, w, h);
+            }
         } else {
             // Regular clip
             if (ax + aw < bx || ay + ah < by || ax > bx + bw ||
@@ -992,7 +1202,9 @@ static void blend_vector_clip(ImageContext *state, ASS_Image *head)
                 }
                 if (batch) {
                     batch->clips[batch->n_clips++] = (ClipJob) {
-                        nbuffer, src, mask, ns, as, bs, w, h
+                        .dst = nbuffer, .src = src, .mask = mask,
+                        .dst_stride = (int) ns, .src_stride = as, .mask_stride = bs,
+                        .w = w, .h = h, .inverse = false,
                     };
                     batch->clip_pixels += (size_t) w * h;
                     if (batch->n_clips == CLIP_BATCH_CAPACITY)
@@ -1389,6 +1601,8 @@ static void free_render_context(RenderContext *state)
     state->family.len = 0;
     state->clip_drawing_text.str = NULL;
     state->clip_drawing_text.len = 0;
+    ass_cache_dec_ref(state->clip_drawing_outline);
+    state->clip_drawing_outline = NULL;
     state->text_info.length = 0;
 }
 
@@ -1495,8 +1709,13 @@ size_t ass_outline_construct(void *key, void *value, void *priv)
             if (!ass_drawing_parse(&v->outline[0], &bbox, text, render_priv->library))
                 return 1;
 
-            v->advance = bbox.x_max - bbox.x_min;
-            v->asc = bbox.y_max - bbox.y_min;
+            if (bbox.x_min <= bbox.x_max && bbox.y_min <= bbox.y_max) {
+                v->advance = bbox.x_max - bbox.x_min;
+                v->asc = bbox.y_max - bbox.y_min;
+            } else {
+                v->advance = 0;
+                v->asc = 0;
+            }
             v->desc = 0;
             break;
         }
@@ -1626,11 +1845,99 @@ static void calc_transform_matrix(RenderContext *state,
  * After that, bitmaps are added to the cache.
  * They are returned in info->bm (glyph), info->bm_o (outline).
  */
+// Compute conservative screen-space pixel bbox of an outline under 3x3 matrix `m`.
+// Returns false if perspective crosses near plane (z <= 0.1) or coordinates exceed safe range.
+static bool project_cbox_screen(const ASS_Rect *cbox, const double m[3][3],
+                                double pad_x, double pad_y,
+                                int32_t *ox0, int32_t *oy0,
+                                int32_t *ox1, int32_t *oy1)
+{
+    if (cbox->x_min > cbox->x_max || cbox->y_min > cbox->y_max)
+        return false;
+    double xs[2] = { (double) cbox->x_min - pad_x, (double) cbox->x_max + pad_x };
+    double ys[2] = { (double) cbox->y_min - pad_y, (double) cbox->y_max + pad_y };
+    double min_x = 1e30, min_y = 1e30, max_x = -1e30, max_y = -1e30;
+    for (int ix = 0; ix < 2; ix++) {
+        for (int iy = 0; iy < 2; iy++) {
+            double z = m[2][0] * xs[ix] + m[2][1] * ys[iy] + m[2][2];
+            if (!(z > 0.1))
+                return false;
+            double inv_z = 1.0 / (z * 64.0);
+            double px = (m[0][0] * xs[ix] + m[0][1] * ys[iy] + m[0][2]) * inv_z;
+            double py = (m[1][0] * xs[ix] + m[1][1] * ys[iy] + m[1][2]) * inv_z;
+            if (px < min_x) min_x = px;
+            if (px > max_x) max_x = px;
+            if (py < min_y) min_y = py;
+            if (py > max_y) max_y = py;
+        }
+    }
+    if (!(min_x > -1e8 && max_x < 1e8 && min_y > -1e8 && max_y < 1e8))
+        return false;
+    *ox0 = (int32_t) floor(min_x) - 2;
+    *oy0 = (int32_t) floor(min_y) - 2;
+    *ox1 = (int32_t) ceil(max_x) + 2;
+    *oy1 = (int32_t) ceil(max_y) + 2;
+    return true;
+}
+
+static void apply_viewport_clip_key(ASS_Renderer *render_priv, BitmapHashKey *key,
+                                    ASS_Vector pos, int pad_x, int pad_y)
+{
+    double m[3][3];
+    restore_transform(m, key);
+    const ASS_Rect *cb = &key->outline->cbox;
+    if (cb->x_min > cb->x_max || cb->y_min > cb->y_max)
+        return;
+
+    int32_t lx0, ly0, lx1, ly1;
+    bool finite = project_cbox_screen(cb, m, 64.0, 64.0, &lx0, &ly0, &lx1, &ly1);
+
+    // Viewport in bitmap-local coords (relative to `pos`), snapped to 64px grid
+    int32_t vx0 = floor_align(-pad_x - pos.x, 64);
+    int32_t vy0 = floor_align(-pad_y - pos.y, 64);
+    int32_t vx1 = ceil_align(render_priv->width + pad_x - pos.x, 64);
+    int32_t vy1 = ceil_align(render_priv->height + pad_y - pos.y, 64);
+
+    if (!finite) {
+        // Perspective crossed near plane -> clip to padded viewport to prevent OOM
+        key->clip_min.x = vx0;
+        key->clip_min.y = vy0;
+        key->clip_max.x = vx1;
+        key->clip_max.y = vy1;
+        return;
+    }
+
+    int64_t uw = (int64_t) lx1 - lx0;
+    int64_t uh = (int64_t) ly1 - ly0;
+    if (uw <= 0 || uh <= 0)
+        return;
+    int32_t cx0 = FFMAX(lx0, vx0);
+    int32_t cy0 = FFMAX(ly0, vy0);
+    int32_t cx1 = FFMIN(lx1, vx1);
+    int32_t cy1 = FFMIN(ly1, vy1);
+    if (cx0 >= cx1 || cy0 >= cy1)
+        return;
+
+    int64_t cw = (int64_t) cx1 - cx0;
+    int64_t ch = (int64_t) cy1 - cy0;
+    int64_t unclipped_area = uw * uh;
+    int64_t clipped_area   = cw * ch;
+    int64_t frame_area     = (int64_t) render_priv->width * render_priv->height;
+
+    if (unclipped_area > 256 * 256 &&
+        (unclipped_area > 2 * clipped_area || unclipped_area > frame_area)) {
+        key->clip_min.x = cx0;
+        key->clip_min.y = cy0;
+        key->clip_max.x = cx1;
+        key->clip_max.y = cy1;
+    }
+}
+
 static void
 get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
                  int32_t *leftmost_x,
                  ASS_Vector *pos, ASS_Vector *pos_o,
-                 ASS_DVector *offset, bool first, int flags,
+                 ASS_DVector *offset, bool *has_offset, int flags,
                  double *c0_out, int32_t *qr0_out)
 {
     ASS_Renderer *render_priv = state->renderer;
@@ -1651,14 +1958,74 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
     if (info->effect_type == EF_KARAOKE_KF)
         ass_outline_update_min_transformed_x(&info->outline->outline[0], m, leftmost_x);
 
+    // Conservative screen-space padding covering \be, Gaussian \blur support, and \shad
+    int pad_x = 8 + ass_be_padding(info->be) +
+                (info->blur > 0.0 ? (int) ceil(info->blur * state->blur_scale_x * 7.5) + 8 : 0) +
+                ((flags & FILTER_NONZERO_SHADOW) ?
+                    (int) ceil(fabs(info->shadow_x * state->border_scale_x)) + 2 : 0);
+    int pad_y = 8 + ass_be_padding(info->be) +
+                (info->blur > 0.0 ? (int) ceil(info->blur * state->blur_scale_y * 7.5) + 8 : 0) +
+                ((flags & FILTER_NONZERO_SHADOW) ?
+                    (int) ceil(fabs(info->shadow_y * state->border_scale_y)) + 2 : 0);
+
+    bool first = !(*has_offset);
+
+    if (!(flags & FILTER_BORDER_STYLE_3) &&
+        (!(flags & FILTER_NONZERO_BORDER) ||
+         (fabs(tr->scale.x) > 1e-6 && fabs(tr->scale.y) > 1e-6))) {
+        int32_t vx0 = 0, vy0 = 0;
+        int32_t vx1 = render_priv->width, vy1 = render_priv->height;
+        if (!state->clip_mode) {
+            vx0 = FFMINMAX(state->clip_x0, 0, render_priv->width);
+            vy0 = FFMINMAX(state->clip_y0, 0, render_priv->height);
+            vx1 = FFMINMAX(state->clip_x1, 0, render_priv->width);
+            vy1 = FFMINMAX(state->clip_y1, 0, render_priv->height);
+        }
+        bool empty_clip = (vx0 >= vx1 || vy0 >= vy1);
+        bool culled = empty_clip;
+        if (!culled) {
+            double bx_ol = (flags & FILTER_NONZERO_BORDER) ?
+                (64.0 * state->border_scale_x * fabs(info->border_x) /
+                 fabs(tr->scale.x) / render_priv->par_scale_x) : 0.0;
+            double by_ol = (flags & FILTER_NONZERO_BORDER) ?
+                (64.0 * state->border_scale_y * fabs(info->border_y) /
+                 fabs(tr->scale.y)) : 0.0;
+            int32_t sx0, sy0, sx1, sy1;
+            if (project_cbox_screen(&info->outline->cbox, m,
+                                    bx_ol + 128.0, by_ol + 128.0,
+                                    &sx0, &sy0, &sx1, &sy1)) {
+                if (sx1 <= vx0 - pad_x || sy1 <= vy0 - pad_y ||
+                    sx0 >= vx1 + pad_x || sy0 >= vy1 + pad_y)
+                    culled = true;
+            }
+        }
+        if (culled) {
+            if (state->event_cache_kind == EVENT_CACHE_TRANSLATE)
+                state->event_cache_kind = EVENT_CACHE_NONE;
+            if (first && offset && info->outline->outline[0].n_points) {
+                BitmapHashKey tmp_key;
+                tmp_key.outline = info->outline;
+                ASS_Vector tmp_pos;
+                if (quantize_transform(m, &tmp_pos, offset, true, &tmp_key, NULL, NULL))
+                    *has_offset = true;
+            }
+            return;
+        }
+    }
+
     BitmapHashKey key;
     key.outline = info->outline;
     if (!quantize_transform(m, pos, offset, first, &key, c0_out, qr0_out))
         return;
 
+    apply_viewport_clip_key(render_priv, &key, *pos, pad_x, pad_y);
+    if (key.clip_max.x > key.clip_min.x && state->event_cache_kind == EVENT_CACHE_TRANSLATE)
+        state->event_cache_kind = EVENT_CACHE_NONE;
     info->bm = ass_cache_get(render_priv->cache.bitmap_cache, &key, state);
-    if (!info->bm || !info->bm->buffer)
+    if (!info->bm || (!info->bm->buffer && info->bm->w != -1))
         info->bm = NULL;
+    else
+        *has_offset = true;
 
     *pos_o = *pos;
 
@@ -1780,12 +2147,18 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
             !quantize_transform(m, pos_o, offset, false, &key, NULL, NULL))
         return;
 
+    apply_viewport_clip_key(render_priv, &key, *pos_o, pad_x, pad_y);
+    if (key.clip_max.x > key.clip_min.x && state->event_cache_kind == EVENT_CACHE_TRANSLATE)
+        state->event_cache_kind = EVENT_CACHE_NONE;
     info->bm_o = ass_cache_get(render_priv->cache.bitmap_cache, &key, state);
-    if (!info->bm_o || !info->bm_o->buffer) {
+    if (!info->bm_o || (!info->bm_o->buffer && info->bm_o->w != -1)) {
         info->bm_o = NULL;
         *pos_o = *pos;
-    } else if (!info->bm)
-        *pos = *pos_o;
+    } else {
+        *has_offset = true;
+        if (!info->bm)
+            *pos = *pos_o;
+    }
 }
 
 static inline size_t outline_size(const ASS_Outline* outline)
@@ -1793,16 +2166,49 @@ static inline size_t outline_size(const ASS_Outline* outline)
     return sizeof(ASS_Vector) * outline->n_points + outline->n_segments;
 }
 
-size_t ass_bitmap_construct(void *key, void *value, void *priv)
+static bool outline_to_bitmap_mt(const BitmapEngine *engine, RasterizerData *rst,
+                                 Bitmap *bm, ASS_Outline *o1, ASS_Outline *o2)
 {
-    RenderContext *state = priv;
-    BitmapHashKey *k = key;
-    Bitmap *bm = value;
+    if (o1 && !ass_rasterizer_set_outline(rst, o1, false))
+        return false;
+    if (o2 && !ass_rasterizer_set_outline(rst, o2, !!o1))
+        return false;
+    if (rst->bbox.x_min > rst->bbox.x_max || rst->bbox.y_min > rst->bbox.y_max)
+        return false;
 
+    int32_t x_min = (rst->bbox.x_min -   1) >> 6;
+    int32_t y_min = (rst->bbox.y_min -   1) >> 6;
+    int32_t x_max = (rst->bbox.x_max + 127) >> 6;
+    int32_t y_max = (rst->bbox.y_max + 127) >> 6;
+    int32_t w = x_max - x_min;
+    int32_t h = y_max - y_min;
+
+    int mask = (1 << engine->tile_order) - 1;
+    if (w < 0 || h < 0 || w > INT_MAX - mask || h > INT_MAX - mask)
+        return false;
+
+    int32_t tile_w = (w + mask) & ~mask;
+    int32_t tile_h = (h + mask) & ~mask;
+    if (!ass_alloc_bitmap(engine, bm, tile_w, tile_h, false))
+        return false;
+    bm->left = x_min;
+    bm->top  = y_min;
+
+    if (!ass_rasterizer_fill(engine, rst, bm->buffer,
+                             x_min, y_min, bm->stride, tile_h, bm->stride)) {
+        ass_free_bitmap(bm);
+        return false;
+    }
+    return true;
+}
+
+static void build_bitmap_job(const BitmapEngine *engine, RasterizerData *rst,
+                             BitmapHashKey *k, Bitmap *bm)
+{
     double m[3][3];
     restore_transform(m, k);
 
-    ASS_Outline outline[2];
+    ASS_Outline outline[2] = {{0}};
     if (k->matrix_z.x || k->matrix_z.y) {
         ass_outline_transform_3d(&outline[0], &k->outline->outline[0], m);
         ass_outline_transform_3d(&outline[1], &k->outline->outline[1], m);
@@ -1811,13 +2217,76 @@ size_t ass_bitmap_construct(void *key, void *value, void *priv)
         ass_outline_transform_2d(&outline[1], &k->outline->outline[1], m);
     }
 
-    if (!ass_outline_to_bitmap(state, bm, &outline[0], &outline[1]))
+    bool ok;
+    if (k->clip_max.x > k->clip_min.x && k->clip_max.y > k->clip_min.y)
+        ok = ass_outline_to_bitmap_clipped_ex(engine, rst, bm,
+                                              &outline[0], &outline[1],
+                                              k->clip_min.x, k->clip_min.y,
+                                              k->clip_max.x, k->clip_max.y);
+    else
+        ok = outline_to_bitmap_mt(engine, rst, bm, &outline[0], &outline[1]);
+    if (!ok)
         memset(bm, 0, sizeof(*bm));
     ass_outline_free(&outline[0]);
     ass_outline_free(&outline[1]);
+}
 
-    return sizeof(BitmapHashKey) + sizeof(Bitmap) + bitmap_size(bm) +
-           sizeof(OutlineHashValue) + outline_size(&k->outline->outline[0]) + outline_size(&k->outline->outline[1]);
+static void run_bitmap(void *data, unsigned index)
+{
+    FrameBatch *batch = data;
+    RasterizerData *rst = &batch->rasterizers[index];
+    for (unsigned i = index; i < batch->n_bitmaps; i += batch->n_bitmap_chunks) {
+        BitmapJob *job = &batch->bitmaps[i];
+        build_bitmap_job(batch->engine, rst, job->key, job->value);
+        job->done = true;
+    }
+}
+
+static void flush_bitmaps(ASS_Renderer *priv)
+{
+    FrameBatch *batch = priv->batch;
+    if (!batch || !batch->n_bitmaps)
+        return;
+
+    if (batch->n_bitmaps > 1 && batch->rasterizers_inited == COMPOSITE_WORKERS) {
+        batch->n_bitmap_chunks = FFMIN(batch->n_bitmaps, COMPOSITE_WORKERS);
+        batch->dispatch(batch->opaque, run_bitmap, batch, batch->n_bitmap_chunks);
+    }
+    for (unsigned i = 0; i < batch->n_bitmaps; i++) {
+        BitmapJob *job = &batch->bitmaps[i];
+        if (!job->done)
+            build_bitmap_job(batch->engine, &priv->state.rasterizer,
+                             job->key, job->value);
+        ass_cache_add_size(job->value, bitmap_size(job->value));
+    }
+    batch->n_bitmaps = batch->n_bitmap_chunks = 0;
+}
+
+size_t ass_bitmap_construct(void *key, void *value, void *priv)
+{
+    RenderContext *state = priv;
+    BitmapHashKey *k = key;
+    Bitmap *bm = value;
+    FrameBatch *batch = state->renderer->batch;
+    size_t meta = sizeof(BitmapHashKey) + sizeof(Bitmap) +
+                  sizeof(OutlineHashValue) +
+                  outline_size(&k->outline->outline[0]) +
+                  outline_size(&k->outline->outline[1]);
+
+    if (batch && batch->defer_bitmaps &&
+            batch->rasterizers_inited == COMPOSITE_WORKERS &&
+            (k->outline->outline[0].n_segments ||
+             k->outline->outline[1].n_segments)) {
+        if (batch->n_bitmaps == BITMAP_BATCH_CAPACITY)
+            flush_bitmaps(state->renderer);
+        memset(bm, 0, sizeof(*bm));
+        bm->w = -1;
+        batch->bitmaps[batch->n_bitmaps++] = (BitmapJob) { k, bm, false };
+        return meta;
+    }
+
+    build_bitmap_job(&state->renderer->engine, &state->rasterizer, k, bm);
+    return meta + bitmap_size(bm);
 }
 
 static void measure_text_on_eol(RenderContext *state, double scale, int cur_line,
@@ -2756,9 +3225,13 @@ static void render_and_combine_glyphs(RenderContext *state,
     unsigned nb_bitmaps = 0;
     size_t nb_refs = 0;
     bool new_run = true;
+    bool has_offset = false;
     CombinedBitmapInfo *combined_info = text_info->combined_bitmaps;
     CombinedBitmapInfo *current_info = NULL;
     ASS_DVector offset;
+    if (render_priv->batch &&
+            render_priv->batch->rasterizers_inited == COMPOSITE_WORKERS)
+        render_priv->batch->defer_bitmaps = true;
     for (int i = 0; i < text_info->length; i++) {
         GlyphInfo *info = text_info->glyphs + i;
         if (info->starts_new_run) new_run = true;
@@ -2861,6 +3334,7 @@ static void render_and_combine_glyphs(RenderContext *state,
 
                 nb_bitmaps++;
                 new_run = false;
+                has_offset = false;
             }
             assert(current_info);
             if (state->event_cache_kind == EVENT_CACHE_COLOR_T &&
@@ -2875,7 +3349,7 @@ static void render_and_combine_glyphs(RenderContext *state,
             info->pos.x = double_to_d6(device_x + d6_to_double(info->pos.x) * render_priv->par_scale_x);
             info->pos.y = double_to_d6(device_y) + (uint32_t) info->pos.y;
             get_bitmap_glyph(state, info, &current_info->leftmost_x, &pos, &pos_o,
-                             &offset, is_first_bm, flags,
+                             &offset, &has_offset, flags,
                              is_first_bm ? c0_tmp : NULL,
                              is_first_bm ? qr0_tmp : NULL);
 
@@ -2912,6 +3386,44 @@ static void render_and_combine_glyphs(RenderContext *state,
     }
 
     FrameBatch *batch = render_priv->batch;
+    if (batch && batch->defer_bitmaps) {
+        batch->defer_bitmaps = false;
+        if (batch->n_bitmaps) {
+            flush_bitmaps(render_priv);
+            for (int r_i = 0; r_i < (int) nb_bitmaps; r_i++) {
+                CombinedBitmapInfo *ci = &combined_info[r_i];
+                BitmapRef *brefs = text_info->bitmap_refs + ci->first_bitmap;
+                size_t out = 0;
+                bool changed = false;
+                for (size_t j = 0; j < ci->bitmap_count; j++) {
+                    BitmapRef ref = brefs[j];
+                    if (ref.bm && !ref.bm->buffer) {
+                        ref.bm = NULL;
+                        changed = true;
+                    }
+                    if (ref.bm_o && !ref.bm_o->buffer) {
+                        ref.bm_o = NULL;
+                        changed = true;
+                    }
+                    if (!ref.bm && !ref.bm_o)
+                        continue;
+                    if (!ref.bm)
+                        ref.pos = ref.pos_o;
+                    else if (!ref.bm_o)
+                        ref.pos_o = ref.pos;
+                    brefs[out++] = ref;
+                }
+                if (changed) {
+                    ci->bitmap_count = out;
+                    ci->x = ci->y = INT_MAX;
+                    for (size_t j = 0; j < out; j++) {
+                        ci->x = FFMIN(ci->x, brefs[j].pos.x);
+                        ci->y = FFMIN(ci->y, brefs[j].pos.y);
+                    }
+                }
+            }
+        }
+    }
     if (batch && (nb_bitmaps > RUN_BATCH_CAPACITY - batch->n_runs ||
                   state->border_style == 4))
         flush_events(render_priv);
@@ -3109,6 +3621,8 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
                    k->bitmap_count * sizeof(BitmapRef);
     if (batch) {
         assert(batch->n_composites < RUN_BATCH_CAPACITY);
+        memset(value, 0, sizeof(CompositeHashValue));
+        ((CompositeHashValue *) value)->bm.w = -1;
         batch->composites[batch->n_composites++] = (CompositeJob) {k, value, false};
         return bytes;
     }
@@ -3131,7 +3645,7 @@ static void run_composite(void *data, unsigned index)
 static void flush_events(ASS_Renderer *priv)
 {
     FrameBatch *batch = priv->batch;
-    if (!batch || !batch->n_events)
+    if (!batch || (!batch->n_events && !batch->n_composites))
         return;
 
     if (batch->n_composites > 1) {
@@ -3167,7 +3681,17 @@ static void render_event_bitmaps(RenderContext *state, EventImages *event)
         .border_style = state->border_style,
     };
     prepare_vector_clip(state, &context);
-    if (!batch || !batch->n_composites) {
+    bool event_has_pending_composite = false;
+    if (batch && batch->n_composites) {
+        for (unsigned i = 0; i < context.n_bitmaps; i++) {
+            if (context.bitmaps[i].image &&
+                    context.bitmaps[i].image->bm.w == -1) {
+                event_has_pending_composite = true;
+                break;
+            }
+        }
+    }
+    if (!event_has_pending_composite) {
         event->imgs = render_text(&context);
         return;
     }
@@ -4407,16 +4931,19 @@ ass_render_event(RenderContext *state, ASS_Event *event,
     }
 
     EventCacheKey cache_key = {0};
+    uint64_t style_fp = 0;
+    bool have_cache_key = false;
     bool can_use_cache = !render_priv->glyph_run_callback &&
                          render_priv->cache.composite_max_size >= MEGABYTE;
     if (can_use_cache) {
-        uint64_t style_fp = get_style_fingerprint(render_priv, event->Style);
-        if (style_fp) {
+        style_fp = get_style_fingerprint(render_priv, event->Style);
+        if (!style_fp) {
+            can_use_cache = false;
+        } else if (render_priv->event_cache) {
             compute_event_cache_key(render_priv, event, style_fp, &cache_key);
+            have_cache_key = true;
             if (event_cache_replay(render_priv, event, &cache_key, event_images))
                 return true;
-        } else {
-            can_use_cache = false;
         }
     }
 
@@ -4695,6 +5222,8 @@ ass_render_event(RenderContext *state, ASS_Event *event,
                           render_priv->batch->n_events > prev_batch_events;
     if (can_use_cache && !batch_deferred &&
         state->event_cache_kind != EVENT_CACHE_NONE) {
+        if (!have_cache_key)
+            compute_event_cache_key(render_priv, event, style_fp, &cache_key);
         event_cache_store(render_priv, &cache_key, state, event_images);
     }
 
@@ -5236,56 +5765,420 @@ static ASS_Image *ass_free_image(ASS_Renderer *render_priv, ASS_Image *img) {
     return next;
 }
 
-#define EVENT_BLOCK_SHIFT 6
-#define EVENT_BLOCK_SIZE (1 << EVENT_BLOCK_SHIFT)
+#define EVENT_SORT_MIN_EVENTS (EVENT_BLOCK_SIZE * 4)
+
+static inline bool event_start_less(const ASS_Event *events, int a, int b)
+{
+    long long sa = events[a].Start;
+    long long sb = events[b].Start;
+    return sa != sb ? sa < sb : a < b;
+}
+
+static void sift_down_eids_by_start(const ASS_Event *events, int *eids,
+                                    size_t root, size_t n)
+{
+    int v = eids[root];
+    for (;;) {
+        size_t child = 2 * root + 1;
+        if (child >= n)
+            break;
+        if (child + 1 < n && event_start_less(events, eids[child], eids[child + 1]))
+            child++;
+        if (!event_start_less(events, v, eids[child]))
+            break;
+        eids[root] = eids[child];
+        root = child;
+    }
+    eids[root] = v;
+}
+
+static void sort_eids_by_start(const ASS_Event *events, int *eids, int count)
+{
+    if (count < 2)
+        return;
+
+    bool fits_u32 = count >= 256;
+    if (fits_u32) {
+        for (int i = 0; i < count; i++) {
+            long long s = events[eids[i]].Start;
+            if (s < 0 || s > 0xFFFFFFFFLL) {
+                fits_u32 = false;
+                break;
+            }
+        }
+    }
+
+    if (fits_u32) {
+        int *tmp = malloc((size_t) count * sizeof(*tmp));
+        if (tmp) {
+            int *src = eids;
+            int *dst = tmp;
+            for (int shift = 0; shift < 32; shift += 8) {
+                size_t hist[256] = {0};
+                for (int i = 0; i < count; i++)
+                    hist[((uint32_t) events[src[i]].Start >> shift) & 0xFFu]++;
+                bool single_bucket = false;
+                for (int b = 0; b < 256; b++) {
+                    if (hist[b] == (size_t) count) {
+                        single_bucket = true;
+                        break;
+                    }
+                }
+                if (single_bucket)
+                    continue;
+                size_t sum = 0;
+                for (int b = 0; b < 256; b++) {
+                    size_t c = hist[b];
+                    hist[b] = sum;
+                    sum += c;
+                }
+                for (int i = 0; i < count; i++) {
+                    uint32_t bucket = ((uint32_t) events[src[i]].Start >> shift) & 0xFFu;
+                    dst[hist[bucket]++] = src[i];
+                }
+                int *swap = src;
+                src = dst;
+                dst = swap;
+            }
+            if (src != eids)
+                memcpy(eids, src, (size_t) count * sizeof(*eids));
+            free(tmp);
+            return;
+        }
+    }
+
+    size_t n = (size_t) count;
+    for (size_t i = n / 2; i-- > 0;)
+        sift_down_eids_by_start(events, eids, i, n);
+    for (size_t end = n - 1; end > 0; end--) {
+        int top = eids[0];
+        eids[0] = eids[end];
+        eids[end] = top;
+        sift_down_eids_by_start(events, eids, 0, end);
+    }
+}
+
+static void sort_active_eids(int *eids, int n)
+{
+    if (n < 2)
+        return;
+    if (n <= 32) {
+        for (int i = 1; i < n; i++) {
+            int v = eids[i];
+            int j = i;
+            while (j > 0 && eids[j - 1] > v) {
+                eids[j] = eids[j - 1];
+                j--;
+            }
+            eids[j] = v;
+        }
+        return;
+    }
+    size_t sz = (size_t) n;
+    for (size_t i = sz / 2; i-- > 0;) {
+        size_t root = i;
+        int v = eids[root];
+        for (;;) {
+            size_t child = 2 * root + 1;
+            if (child >= sz)
+                break;
+            if (child + 1 < sz && eids[child + 1] > eids[child])
+                child++;
+            if (eids[child] <= v)
+                break;
+            eids[root] = eids[child];
+            root = child;
+        }
+        eids[root] = v;
+    }
+    for (size_t end = sz - 1; end > 0; end--) {
+        int top = eids[0];
+        eids[0] = eids[end];
+        eids[end] = top;
+        size_t root = 0;
+        int v = eids[0];
+        for (;;) {
+            size_t child = 2 * root + 1;
+            if (child >= end)
+                break;
+            if (child + 1 < end && eids[child + 1] > eids[child])
+                child++;
+            if (eids[child] <= v)
+                break;
+            eids[root] = eids[child];
+            root = child;
+        }
+        eids[root] = v;
+    }
+}
+
+static bool ensure_event_blocks_cap(ASS_ParserPriv *parser_priv, int n_blocks)
+{
+    if (n_blocks <= parser_priv->event_block_cap)
+        return true;
+    int doubled = parser_priv->event_block_cap <= INT_MAX / 2
+                      ? parser_priv->event_block_cap * 2
+                      : INT_MAX;
+    int new_cap = FFMAX(n_blocks, doubled);
+    long long *start = ass_realloc_array(parser_priv->event_block_start,
+                                         new_cap, sizeof(*start));
+    if (!start)
+        return false;
+    parser_priv->event_block_start = start;
+    long long *end = ass_realloc_array(parser_priv->event_block_end,
+                                       new_cap, sizeof(*end));
+    if (!end)
+        return false;
+    parser_priv->event_block_end = end;
+    long long *min_end = ass_realloc_array(parser_priv->event_block_min_end,
+                                           new_cap, sizeof(*min_end));
+    if (!min_end)
+        return false;
+    parser_priv->event_block_min_end = min_end;
+    long long *pmax = ass_realloc_array(parser_priv->event_block_prefix_max_end,
+                                        new_cap, sizeof(*pmax));
+    if (!pmax)
+        return false;
+    parser_priv->event_block_prefix_max_end = pmax;
+    parser_priv->event_block_cap = new_cap;
+    return true;
+}
 
 /**
  * \brief Bring the per-block event timing summaries up to date.
- * Only blocks at or after event_blocks_valid are recomputed, and nothing
- * is written to the track if the summaries are already current.
+ * Sorted tracks without long-duration outliers stay on the O(N) direct path
+ * with O(log N) binary-search bounds (and abs_eid indexing for O(1) prefix
+ * pruning). Unsorted, interleaved, or watermark-bearing tracks build a
+ * Start-sorted index with outliers partitioned out.
  * \return false if the summaries could not be allocated
  */
-static bool update_event_blocks(ASS_Track *track)
+bool ass_update_event_blocks(ASS_Track *track)
 {
     ASS_ParserPriv *parser_priv = track->parser_priv;
+    int head = ass_events_head_offset(track);
     int n_events = track->n_events;
-    // keep block arithmetic and skipping in ass_render_frame within int
-    if (n_events > INT_MAX - EVENT_BLOCK_SIZE)
-        return false;
-    if (parser_priv->event_blocks_valid == n_events)
+    if (n_events <= 0) {
+        parser_priv->event_blocks_sorted = 0;
+        parser_priv->event_blocks_valid = head;
         return true;
-    int n_blocks = (n_events + EVENT_BLOCK_SIZE - 1) >> EVENT_BLOCK_SHIFT;
+    }
+    // keep block arithmetic and skipping in ass_render_frame within int
+    if (n_events > INT_MAX - EVENT_BLOCK_SIZE - head)
+        return false;
+    int abs_end = head + n_events;
 
-    if (n_blocks > parser_priv->event_block_cap) {
-        long long *start = ass_realloc_array(parser_priv->event_block_start,
-                                             n_blocks, sizeof(*start));
-        if (!start)
-            return false;
-        parser_priv->event_block_start = start;
-        long long *end = ass_realloc_array(parser_priv->event_block_end,
-                                           n_blocks, sizeof(*end));
-        if (!end)
-            return false;
-        parser_priv->event_block_end = end;
-        parser_priv->event_block_cap = n_blocks;
+    if (!parser_priv->event_blocks_sorted &&
+            parser_priv->event_blocks_valid == abs_end)
+        return true;
+
+    if (parser_priv->event_blocks_sorted &&
+            parser_priv->event_blocks_valid == parser_priv->event_sorted_total) {
+        if (n_events == parser_priv->event_sorted_total)
+            return true;
+        if (n_events > parser_priv->event_sorted_total) {
+            int tail = n_events - parser_priv->event_sorted_total;
+            if (tail < FFMAX(EVENT_SORT_MIN_EVENTS, parser_priv->event_sorted_total >> 3))
+                return true;
+        }
     }
 
-    int valid = FFMIN(parser_priv->event_blocks_valid, n_events);
-    for (int b = valid >> EVENT_BLOCK_SHIFT; b < n_blocks; b++) {
+    int b0 = head >> EVENT_BLOCK_SHIFT;
+    int n_blocks = (abs_end + EVENT_BLOCK_SIZE - 1) >> EVENT_BLOCK_SHIFT;
+    if (!ensure_event_blocks_cap(parser_priv, n_blocks))
+        return false;
+
+    // Small tracks or direct-mode check: keep O(N) zero-overhead path when sorted
+    // without long-duration outliers.
+    if (n_events < EVENT_SORT_MIN_EVENTS || !parser_priv->event_blocks_sorted) {
+        int valid = parser_priv->event_blocks_sorted ?
+            head : FFMAX(head, FFMIN(parser_priv->event_blocks_valid, abs_end));
+        int start_b = valid >> EVENT_BLOCK_SHIFT;
+        long long run_max = start_b > b0 ?
+            parser_priv->event_block_prefix_max_end[start_b - 1] : LLONG_MIN;
+        ASS_Event *base = head ? parser_priv->events_alloc_base : track->events;
+
+        for (int b = start_b; b < n_blocks; b++) {
+            int first = FFMAX(b << EVENT_BLOCK_SHIFT, head);
+            int last = FFMIN((b + 1) << EVENT_BLOCK_SHIFT, abs_end);
+            long long min_start = LLONG_MAX, max_end = LLONG_MIN, min_end_v = LLONG_MAX;
+            for (int i = first; i < last; i++) {
+                ASS_Event *event = base + i;
+                long long end = event->Start + event->Duration;
+                min_start = FFMIN(min_start, event->Start);
+                max_end = FFMAX(max_end, end);
+                min_end_v = FFMIN(min_end_v, end);
+            }
+            parser_priv->event_block_start[b] = min_start;
+            parser_priv->event_block_end[b] = max_end;
+            parser_priv->event_block_min_end[b] = min_end_v;
+            run_max = FFMAX(run_max, max_end);
+            parser_priv->event_block_prefix_max_end[b] = run_max;
+        }
+
+        bool mono = true;
+        long long global_min_start = parser_priv->event_block_start[b0];
+        long long global_max_end = parser_priv->event_block_end[b0];
+        for (int b = b0 + 1; b < n_blocks; b++) {
+            if (parser_priv->event_block_start[b] < parser_priv->event_block_start[b - 1])
+                mono = false;
+            global_min_start = FFMIN(global_min_start, parser_priv->event_block_start[b]);
+            global_max_end = FFMAX(global_max_end, parser_priv->event_block_end[b]);
+        }
+
+        bool need_sorted = false;
+        if (n_events >= EVENT_SORT_MIN_EVENTS) {
+            if (!mono) {
+                need_sorted = true;
+            } else if (global_max_end > global_min_start) {
+                uint64_t track_span =
+                    (uint64_t) global_max_end - (uint64_t) global_min_start;
+                uint64_t wide_thresh = track_span / 8;
+                if (wide_thresh > 0) {
+                    for (int b = b0; b < n_blocks; b++) {
+                        long long bs = parser_priv->event_block_start[b];
+                        long long be = parser_priv->event_block_end[b];
+                        if (be > bs &&
+                                ((uint64_t) be - (uint64_t) bs) > wide_thresh) {
+                            need_sorted = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!need_sorted) {
+            parser_priv->event_blocks_sorted = 0;
+            parser_priv->event_blocks_mono = mono ? 1 : 0;
+            parser_priv->event_sorted_count = 0;
+            parser_priv->event_sorted_total = 0;
+            parser_priv->event_outlier_count = 0;
+            parser_priv->event_blocks_valid = abs_end;
+            return true;
+        }
+    }
+
+    // Build Start-sorted index with long-duration outliers partitioned out.
+    long long global_min_start = LLONG_MAX;
+    long long global_max_end = LLONG_MIN;
+    for (int i = 0; i < n_events; i++) {
+        ASS_Event *event = track->events + i;
+        long long end = event->Start + event->Duration;
+        global_min_start = FFMIN(global_min_start, event->Start);
+        global_max_end = FFMAX(global_max_end, end);
+    }
+
+    uint64_t track_span = (global_max_end > global_min_start) ?
+        ((uint64_t) global_max_end - (uint64_t) global_min_start) : 0;
+    uint64_t outlier_thresh = (track_span >= 16) ? (track_span / 16) : UINT64_MAX;
+
+    int n_outliers = 0;
+    if (outlier_thresh != UINT64_MAX) {
+        for (int i = 0; i < n_events; i++) {
+            long long dur = track->events[i].Duration;
+            if (dur > 0 && (uint64_t) dur > outlier_thresh)
+                n_outliers++;
+        }
+    }
+    if (n_outliers > (n_events >> 3))
+        n_outliers = 0;
+
+    int n_sorted = n_events - n_outliers;
+    if (n_sorted > parser_priv->event_sorted_cap) {
+        int *arr = ass_realloc_array(parser_priv->event_sorted_eids,
+                                     n_sorted, sizeof(*arr));
+        if (!arr)
+            return false;
+        parser_priv->event_sorted_eids = arr;
+        parser_priv->event_sorted_cap = n_sorted;
+    }
+    if (n_outliers > parser_priv->event_outlier_cap) {
+        int *arr = ass_realloc_array(parser_priv->event_outlier_eids,
+                                     n_outliers, sizeof(*arr));
+        if (!arr)
+            return false;
+        parser_priv->event_outlier_eids = arr;
+        parser_priv->event_outlier_cap = n_outliers;
+    }
+
+    int si = 0, oi = 0;
+    for (int i = 0; i < n_events; i++) {
+        long long dur = track->events[i].Duration;
+        if (n_outliers > 0 && dur > 0 && (uint64_t) dur > outlier_thresh)
+            parser_priv->event_outlier_eids[oi++] = i;
+        else
+            parser_priv->event_sorted_eids[si++] = i;
+    }
+    sort_eids_by_start(track->events, parser_priv->event_sorted_eids, si);
+
+    int sorted_blocks = (si + EVENT_BLOCK_SIZE - 1) >> EVENT_BLOCK_SHIFT;
+    if (sorted_blocks > 0 && !ensure_event_blocks_cap(parser_priv, sorted_blocks))
+        return false;
+
+    long long run_max = LLONG_MIN;
+    for (int b = 0; b < sorted_blocks; b++) {
         int first = b << EVENT_BLOCK_SHIFT;
-        int last = FFMIN(first + EVENT_BLOCK_SIZE, n_events);
-        long long min_start = LLONG_MAX, max_end = LLONG_MIN;
-        for (int i = first; i < last; i++) {
-            ASS_Event *event = track->events + i;
-            // same expression as the activity check in ass_render_frame
+        int last = FFMIN(first + EVENT_BLOCK_SIZE, si);
+        long long min_start = LLONG_MAX, max_end = LLONG_MIN, min_end_v = LLONG_MAX;
+        for (int j = first; j < last; j++) {
+            ASS_Event *event = track->events + parser_priv->event_sorted_eids[j];
             long long end = event->Start + event->Duration;
             min_start = FFMIN(min_start, event->Start);
             max_end = FFMAX(max_end, end);
+            min_end_v = FFMIN(min_end_v, end);
         }
         parser_priv->event_block_start[b] = min_start;
         parser_priv->event_block_end[b] = max_end;
+        parser_priv->event_block_min_end[b] = min_end_v;
+        run_max = FFMAX(run_max, max_end);
+        parser_priv->event_block_prefix_max_end[b] = run_max;
     }
+
+    parser_priv->event_blocks_sorted = 1;
+    parser_priv->event_blocks_mono = 1;
+    parser_priv->event_sorted_count = si;
+    parser_priv->event_outlier_count = oi;
+    parser_priv->event_sorted_total = n_events;
     parser_priv->event_blocks_valid = n_events;
+    return true;
+}
+
+static inline int find_first_active_block(const long long *prefix_max_end,
+                                          int lo, int hi, long long now)
+{
+    while (lo < hi) {
+        int mid = lo + ((hi - lo) >> 1);
+        if (prefix_max_end[mid] <= now)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+static inline int find_end_active_block(const long long *block_start,
+                                        int lo, int n_blocks, long long now)
+{
+    int hi = n_blocks;
+    while (lo < hi) {
+        int mid = lo + ((hi - lo) >> 1);
+        if (block_start[mid] <= now)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+static inline bool push_active_eid(ASS_Renderer *priv, int *n_active, int eid)
+{
+    if (*n_active >= priv->active_eids_cap) {
+        int cap = priv->active_eids_cap ? priv->active_eids_cap * 2 : 256;
+        if (!ASS_REALLOC_ARRAY(priv->active_eids, cap))
+            return false;
+        priv->active_eids_cap = cap;
+    }
+    priv->active_eids[(*n_active)++] = eid;
     return true;
 }
 
@@ -5404,29 +6297,111 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
 
     // render events separately
     ASS_ParserPriv *parser_priv = track->parser_priv;
-    bool use_blocks = update_event_blocks(track);
+    bool use_blocks = ass_update_event_blocks(track);
+    int head = ass_events_head_offset(track);
+    int abs_end = head + track->n_events;
+    int b0 = head >> EVENT_BLOCK_SHIFT;
+    int n_blocks = (abs_end + EVENT_BLOCK_SIZE - 1) >> EVENT_BLOCK_SHIFT;
+    ASS_Event *base = head ? parser_priv->events_alloc_base : track->events;
     int cnt = 0;
-    for (int i = 0; i < track->n_events; i++) {
-        // skip whole blocks without any event active at now
-        if (use_blocks && !(i & (EVENT_BLOCK_SIZE - 1))) {
-            int b = i >> EVENT_BLOCK_SHIFT;
-            int n_blocks =
-                (track->n_events + EVENT_BLOCK_SIZE - 1) >> EVENT_BLOCK_SHIFT;
-            while (b < n_blocks && (parser_priv->event_block_start[b] > now ||
-                                    parser_priv->event_block_end[b] <= now))
-                b++;
-            if (b == n_blocks)
-                break;
-            i = b << EVENT_BLOCK_SHIFT;
+    if (use_blocks && parser_priv->event_blocks_sorted) {
+        int n_sorted = parser_priv->event_sorted_count;
+        int sorted_blocks = (n_sorted + EVENT_BLOCK_SIZE - 1) >> EVENT_BLOCK_SHIFT;
+        int b_start = find_first_active_block(
+            parser_priv->event_block_prefix_max_end, 0, sorted_blocks, now);
+        int b_end = find_end_active_block(
+            parser_priv->event_block_start, b_start, sorted_blocks, now);
+
+        int n_active = 0;
+        bool ok = true;
+        for (int b = b_start; b < b_end && ok; b++) {
+            if (parser_priv->event_block_start[b] > now ||
+                    parser_priv->event_block_end[b] <= now)
+                continue;
+            int first = b << EVENT_BLOCK_SHIFT;
+            int last = FFMIN(first + EVENT_BLOCK_SIZE, n_sorted);
+            for (int j = first; j < last; j++) {
+                int eid = parser_priv->event_sorted_eids[j];
+                ASS_Event *event = track->events + eid;
+                if ((event->Start <= now) &
+                        (now < (event->Start + event->Duration))) {
+                    if (!push_active_eid(priv, &n_active, eid)) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
         }
-        ASS_Event *event = track->events + i;
-        // & instead of && lets compilers that keep it branchless (e.g. gcc)
-        // take a single, rarely taken branch: Start <= now on its own is
-        // unpredictable for events that are not in time order
-        if ((event->Start <= now)
-            & (now < (event->Start + event->Duration))) {
-            if (!render_event_images(priv, event, &cnt))
-                break;
+        for (int j = 0; j < parser_priv->event_outlier_count && ok; j++) {
+            int eid = parser_priv->event_outlier_eids[j];
+            ASS_Event *event = track->events + eid;
+            if ((event->Start <= now) &
+                    (now < (event->Start + event->Duration))) {
+                if (!push_active_eid(priv, &n_active, eid)) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        for (int eid = parser_priv->event_sorted_total;
+                eid < track->n_events && ok; eid++) {
+            ASS_Event *event = track->events + eid;
+            if ((event->Start <= now) &
+                    (now < (event->Start + event->Duration))) {
+                if (!push_active_eid(priv, &n_active, eid)) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (ok) {
+            sort_active_eids(priv->active_eids, n_active);
+            for (int a = 0; a < n_active; a++) {
+                if (!render_event_images(priv, track->events + priv->active_eids[a], &cnt))
+                    break;
+            }
+        } else {
+            for (int i = 0; i < track->n_events; i++) {
+                ASS_Event *event = track->events + i;
+                if ((event->Start <= now) &
+                        (now < (event->Start + event->Duration))) {
+                    if (!render_event_images(priv, event, &cnt))
+                        break;
+                }
+            }
+        }
+    } else if (use_blocks && track->n_events > 0) {
+        int b_start = find_first_active_block(
+            parser_priv->event_block_prefix_max_end, b0, n_blocks, now);
+        int b_end = parser_priv->event_blocks_mono ?
+            find_end_active_block(parser_priv->event_block_start, b_start, n_blocks, now) :
+            n_blocks;
+        bool stop = false;
+        for (int b = b_start; b < b_end && !stop; b++) {
+            if (parser_priv->event_block_start[b] > now ||
+                    parser_priv->event_block_end[b] <= now)
+                continue;
+            int first = FFMAX(b << EVENT_BLOCK_SHIFT, head);
+            int last = FFMIN((b + 1) << EVENT_BLOCK_SHIFT, abs_end);
+            for (int i = first; i < last; i++) {
+                ASS_Event *event = base + i;
+                if ((event->Start <= now) &
+                        (now < (event->Start + event->Duration))) {
+                    if (!render_event_images(priv, event, &cnt)) {
+                        stop = true;
+                        break;
+                    }
+                }
+            }
+        }
+    } else {
+        for (int i = 0; i < track->n_events; i++) {
+            ASS_Event *event = track->events + i;
+            if ((event->Start <= now) &
+                    (now < (event->Start + event->Duration))) {
+                if (!render_event_images(priv, event, &cnt))
+                    break;
+            }
         }
     }
 
@@ -5435,23 +6410,7 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
     if (track->parser_priv->prune_delay >= 0) {
         long long deadline = now - track->parser_priv->prune_delay;
         if (deadline > parser_priv->prune_next_ts) {
-            if (track->n_events < 256) {
-                ass_prune_events(track, deadline);
-            } else {
-                int expired_block_events = 0;
-                if (parser_priv->event_blocks_valid == track->n_events) {
-                    int n_blocks = track->n_events >> EVENT_BLOCK_SHIFT;
-                    int b = 0;
-                    while (b < n_blocks && parser_priv->event_block_end[b] < deadline)
-                        b++;
-                    expired_block_events = b << EVENT_BLOCK_SHIFT;
-                }
-                int batch_threshold = FFMAX(64, track->n_events >> 5);
-                if (expired_block_events >= batch_threshold ||
-                    ++parser_priv->prune_deferred >= 64) {
-                    ass_prune_events(track, deadline);
-                }
-            }
+            ass_prune_events(track, deadline);
         }
     }
 

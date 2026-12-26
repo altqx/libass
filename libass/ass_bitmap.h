@@ -41,9 +41,19 @@ bool ass_copy_bitmap(const BitmapEngine *engine, Bitmap *dst, const Bitmap *src)
 void ass_free_bitmap(Bitmap *bm);
 
 struct render_context;
+struct rasterizer_data;
 
 bool ass_outline_to_bitmap(struct render_context *state, Bitmap *bm,
                            ASS_Outline *outline1, ASS_Outline *outline2);
+bool ass_outline_to_bitmap_clipped_ex(const BitmapEngine *engine,
+                                      struct rasterizer_data *rst, Bitmap *bm,
+                                      ASS_Outline *outline1, ASS_Outline *outline2,
+                                      int32_t cx0, int32_t cy0,
+                                      int32_t cx1, int32_t cy1);
+bool ass_outline_to_bitmap_clipped(struct render_context *state, Bitmap *bm,
+                                   ASS_Outline *outline1, ASS_Outline *outline2,
+                                   int32_t cx0, int32_t cy0,
+                                   int32_t cx1, int32_t cy1);
 
 typedef struct {
     int level, radius;
