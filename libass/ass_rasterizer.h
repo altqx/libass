@@ -42,7 +42,7 @@ struct segment {
     int32_t x_min, x_max, y_min, y_max;
 };
 
-typedef struct {
+typedef struct rasterizer_data {
     int outline_error;  // acceptable error (in 1/64 pixel units)
 
     // usable after rasterizer_set_outline
@@ -67,6 +67,24 @@ void ass_rasterizer_done(RasterizerData *rst);
  */
 bool ass_rasterizer_set_outline(RasterizerData *rst,
                                 const ASS_Outline *path, bool extra);
+
+/**
+ * \brief Compute exact minimum (x, y) of subdivided polyline for tile-grid alignment
+ * \param min_x, min_y in/out: running minimum in 26.6 units (initialize to INT32_MAX)
+ */
+void ass_rasterizer_outline_min(const RasterizerData *rst,
+                                const ASS_Outline *path,
+                                int32_t *min_x, int32_t *min_y);
+
+/**
+ * \brief Convert outline to polyline clipped to [clip_x0, clip_x1] x [clip_y0, clip_y1] (26.6 units)
+ * Drops curves strictly outside right/bottom/left and collapses curves strictly above clip_y0 to
+ * their chord (preserving exact winding while skipping subdivision).
+ */
+bool ass_rasterizer_set_outline_clipped(RasterizerData *rst,
+                                        const ASS_Outline *path, bool extra,
+                                        int32_t clip_x0, int32_t clip_y0,
+                                        int32_t clip_x1, int32_t clip_y1);
 
 /**
  * \brief Polyline rasterization function

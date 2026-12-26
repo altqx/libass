@@ -331,6 +331,7 @@ static void tags_destruct(void *key, void *value)
 {
     TagsHashKey *k = key;
     TagsHashValue *v = value;
+    ass_cache_dec_ref(v->clip_outline);
     free(v->tokens);
     free((char *) k->text.str);
 }

@@ -145,6 +145,93 @@ bool ass_copy_bitmap(const BitmapEngine *engine, Bitmap *dst, const Bitmap *src)
     return true;
 }
 
+bool ass_outline_to_bitmap_clipped_ex(const BitmapEngine *engine,
+                                      RasterizerData *rst, Bitmap *bm,
+                                      ASS_Outline *outline1, ASS_Outline *outline2,
+                                      int32_t cx0, int32_t cy0,
+                                      int32_t cx1, int32_t cy1)
+{
+    int32_t orig_min_x = INT32_MAX, orig_min_y = INT32_MAX;
+    if (outline1)
+        ass_rasterizer_outline_min(rst, outline1, &orig_min_x, &orig_min_y);
+    if (outline2)
+        ass_rasterizer_outline_min(rst, outline2, &orig_min_x, &orig_min_y);
+    if (orig_min_x == INT32_MAX || orig_min_y == INT32_MAX)
+        return false;
+
+    int32_t orig_x_min = (orig_min_x - 1) >> 6;
+    int32_t orig_y_min = (orig_min_y - 1) >> 6;
+
+    int32_t tile_size = 1 << engine->tile_order;
+    int32_t mask = tile_size - 1;
+    const int32_t px_lim = (OUTLINE_MAX >> 6) - tile_size;
+
+    cx0 = FFMINMAX(cx0, -px_lim, px_lim);
+    cy0 = FFMINMAX(cy0, -px_lim, px_lim);
+    cx1 = FFMINMAX(cx1, -px_lim, px_lim);
+    cy1 = FFMINMAX(cy1, -px_lim, px_lim);
+    if (cx0 >= cx1 || cy0 >= cy1)
+        return false;
+
+    // Align clip origin to the unclipped outline's tile grid so tile splits
+    // match unclipped rasterization bit-for-bit.
+    int32_t x_min = cx0 - (int32_t) (((uint32_t) cx0 - (uint32_t) orig_x_min) & (uint32_t) mask);
+    int32_t y_min = cy0 - (int32_t) (((uint32_t) cy0 - (uint32_t) orig_y_min) & (uint32_t) mask);
+    if (x_min < orig_x_min)
+        x_min = orig_x_min;
+    if (y_min < orig_y_min)
+        y_min = orig_y_min;
+
+    int32_t w = cx1 - x_min;
+    int32_t h = cy1 - y_min;
+    if (w <= 0 || h <= 0 || w > INT_MAX - mask || h > INT_MAX - mask)
+        return false;
+
+    int32_t tile_w = (w + mask) & ~mask;
+    int32_t tile_h = (h + mask) & ~mask;
+    if ((int64_t) x_min + tile_w > (OUTLINE_MAX >> 6) ||
+        (int64_t) y_min + tile_h > (OUTLINE_MAX >> 6))
+        return false;
+
+    int32_t c_x0_d6 = int_to_d6(x_min);
+    int32_t c_y0_d6 = int_to_d6(y_min);
+    int32_t c_x1_d6 = int_to_d6(x_min + tile_w);
+    int32_t c_y1_d6 = int_to_d6(y_min + tile_h);
+
+    if (outline1 && !ass_rasterizer_set_outline_clipped(rst, outline1, false,
+                                                        c_x0_d6, c_y0_d6, c_x1_d6, c_y1_d6))
+        return false;
+    if (outline2 && !ass_rasterizer_set_outline_clipped(rst, outline2, !!outline1,
+                                                        c_x0_d6, c_y0_d6, c_x1_d6, c_y1_d6))
+        return false;
+    if (rst->bbox.x_min > rst->bbox.x_max || rst->bbox.y_min > rst->bbox.y_max)
+        return false;
+
+    if (!ass_alloc_bitmap(engine, bm, tile_w, tile_h, false))
+        return false;
+    bm->left = x_min;
+    bm->top  = y_min;
+
+    if (!ass_rasterizer_fill(engine, rst, bm->buffer,
+                             x_min, y_min, bm->stride, tile_h, bm->stride)) {
+        ass_free_bitmap(bm);
+        return false;
+    }
+
+    return true;
+}
+
+bool ass_outline_to_bitmap_clipped(RenderContext *state, Bitmap *bm,
+                                   ASS_Outline *outline1, ASS_Outline *outline2,
+                                   int32_t cx0, int32_t cy0,
+                                   int32_t cx1, int32_t cy1)
+{
+    return ass_outline_to_bitmap_clipped_ex(&state->renderer->engine,
+                                            &state->rasterizer, bm,
+                                            outline1, outline2,
+                                            cx0, cy0, cx1, cy1);
+}
+
 bool ass_outline_to_bitmap(RenderContext *state, Bitmap *bm,
                            ASS_Outline *outline1, ASS_Outline *outline2)
 {

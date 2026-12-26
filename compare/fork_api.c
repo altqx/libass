@@ -2826,6 +2826,329 @@ static void test_mt_evcache_and_parallel_raster_iclip(void)
     ass_free_track(tb);
 }
 
+
+static size_t count_visible_pixels(const ASS_Image *img, int w, int h)
+{
+    size_t count = 0;
+    for (; img; img = img->next) {
+        if (!img->bitmap || img->w <= 0 || img->h <= 0 || (img->color & 0xFF) == 0xFF)
+            continue;
+        for (int y = 0; y < img->h; y++) {
+            int dy = img->dst_y + y;
+            if (dy < 0 || dy >= h)
+                continue;
+            const unsigned char *row = img->bitmap + (ptrdiff_t) y * img->stride;
+            for (int x = 0; x < img->w; x++) {
+                int dx = img->dst_x + x;
+                if (dx >= 0 && dx < w && row[x] > 0)
+                    count++;
+            }
+        }
+    }
+    return count;
+}
+
+static char *make_large_drawing(int n_curves, int x0, int y0, int span_x, int span_y)
+{
+    size_t cap = (size_t) n_curves * 48 + 256;
+    char *buf = xmalloc(cap);
+    size_t len = (size_t) snprintf(buf, cap, "m %d %d b", x0, y0);
+    for (int i = 0; i < n_curves; i++) {
+        int a = (i * 17) % span_x;
+        int b = (i * 31) % span_y;
+        int c = ((i + 1) * 19) % span_x;
+        int d = ((i + 1) * 29) % span_y;
+        int e = ((i + 2) * 23) % span_x;
+        int f = ((i + 2) * 37) % span_y;
+        len += (size_t) snprintf(buf + len, cap - len,
+                                 " %d.%d %d.%d %d.%d %d.%d %d %d",
+                                 x0 + a, i % 10, y0 + b, (i * 3) % 10,
+                                 x0 + c, (i * 7) % 10, y0 + d, (i * 9) % 10,
+                                 x0 + e, y0 + f);
+    }
+    return buf;
+}
+
+static void test_culling_drawing_and_tags_cache(void)
+{
+    const char *hdr =
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 640\nPlayResY: 360\n"
+        "ScaledBorderAndShadow: yes\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+        "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+        "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+        "MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Noto Sans,40,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
+        "0,0,0,0,100,100,0,0,1,2,0,7,0,0,0,1\n"
+        "Style: Draw,Noto Sans,40,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
+        "0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
+
+    ASS_Renderer *ren = new_renderer(library);
+
+    // 1. 3D perspective crossing near plane: \frx45\fry30\t(\frz360) must render
+    //    all 30 frames with 0 OOM drops and visible pixels.
+    {
+        char *draw = make_large_drawing(400, 0, 0, 500, 300);
+        size_t sz = strlen(hdr) + strlen(draw) + 512;
+        char *sc = xmalloc(sz);
+        snprintf(sc, sz,
+                 "%sDialogue: 0,0:00:00.00,0:00:10.00,Draw,,0,0,0,,"
+                 "{\\an5\\pos(320,180)\\frx45\\fry30\\t(0,2000,\\frz360)\\p1}%s\n",
+                 hdr, draw);
+        ASS_Track *tr = parse(sc, strlen(sc));
+        int rendered_frames = 0;
+        for (int f = 0; f < 30; f++) {
+            ASS_Image *img = ass_render_frame(ren, tr, (long long) f * 66, NULL);
+            if (count_visible_pixels(img, FRAME_W, FRAME_H) > 0)
+                rendered_frames++;
+        }
+        CHECK(rendered_frames == 30,
+              "3D perspective OOM regression: only %d/30 frames rendered", rendered_frames);
+        ass_free_track(tr);
+        free(sc);
+        free(draw);
+    }
+
+    // 2. Off-screen culling + conservative padding for blur, shadow, \be, and
+    //    rectangular \clip (including PlayRes != frame_size).
+    {
+        // Completely off-screen \p1 -> 0 visible pixels
+        char sc[4096];
+        snprintf(sc, sizeof(sc),
+                 "%sDialogue: 0,0:00:00.00,0:00:05.00,Draw,,0,0,0,,"
+                 "{\\an7\\pos(-2000,-1500)\\p1}m 0 0 l 200 0 200 200 0 200\n",
+                 hdr);
+        ASS_Track *tr = parse(sc, strlen(sc));
+        CHECK(count_visible_pixels(ass_render_frame(ren, tr, 500, NULL), FRAME_W, FRAME_H) == 0,
+              "completely off-screen drawing must have 0 visible pixels");
+        ass_free_track(tr);
+
+        // Off-screen glyph whose Gaussian blur halo enters left screen edge
+        snprintf(sc, sizeof(sc),
+                 "%sDialogue: 0,0:00:00.00,0:00:05.00,Draw,,0,0,0,,"
+                 "{\\an7\\pos(-25,100)\\blur15\\p1}m 0 0 l 20 0 20 80 0 80\n",
+                 hdr);
+        tr = parse(sc, strlen(sc));
+        CHECK(count_visible_pixels(ass_render_frame(ren, tr, 500, NULL), FRAME_W, FRAME_H) > 0,
+              "off-screen blurred glyph halo entering screen must NOT be culled");
+        ass_free_track(tr);
+
+        // Off-screen glyph whose positive shadow enters left screen edge
+        snprintf(sc, sizeof(sc),
+                 "%sDialogue: 0,0:00:00.00,0:00:05.00,Draw,,0,0,0,,"
+                 "{\\an7\\pos(-25,100)\\xshad30\\yshad0\\p1}m 0 0 l 20 0 20 80 0 80\n",
+                 hdr);
+        tr = parse(sc, strlen(sc));
+        CHECK(count_visible_pixels(ass_render_frame(ren, tr, 500, NULL), FRAME_W, FRAME_H) > 0,
+              "off-screen shadowed glyph (+xshad) entering screen must NOT be culled");
+        ass_free_track(tr);
+
+        // Off-screen glyph whose negative shadow enters right screen edge
+        snprintf(sc, sizeof(sc),
+                 "%sDialogue: 0,0:00:00.00,0:00:05.00,Draw,,0,0,0,,"
+                 "{\\an7\\pos(645,100)\\xshad-30\\yshad0\\p1}m 0 0 l 20 0 20 80 0 80\n",
+                 hdr);
+        tr = parse(sc, strlen(sc));
+        CHECK(count_visible_pixels(ass_render_frame(ren, tr, 500, NULL), FRAME_W, FRAME_H) > 0,
+              "off-screen shadowed glyph (-xshad) entering screen must NOT be culled");
+        ass_free_track(tr);
+
+        // Off-screen glyph with \be5 halo barely entering top edge
+        snprintf(sc, sizeof(sc),
+                 "%sDialogue: 0,0:00:00.00,0:00:05.00,Draw,,0,0,0,,"
+                 "{\\an7\\pos(200,-22)\\be5\\p1}m 0 0 l 60 0 60 20 0 20\n",
+                 hdr);
+        tr = parse(sc, strlen(sc));
+        CHECK(count_visible_pixels(ass_render_frame(ren, tr, 500, NULL), FRAME_W, FRAME_H) > 0,
+              "off-screen \\be5 glyph halo entering screen must NOT be culled");
+        ass_free_track(tr);
+
+        // Rectangular \clip with PlayRes != frame_size (1920x1080 -> 640x360):
+        // verifies clip rect is NOT double-scaled when culling.
+        const char *sc_res =
+            "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n"
+            "[V4+ Styles]\n"
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+            "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+            "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+            "MarginL, MarginR, MarginV, Encoding\n"
+            "Style: Draw,Noto Sans,40,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
+            "0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1\n"
+            "[Events]\n"
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            "Dialogue: 0,0:00:00.00,0:00:05.00,Draw,,0,0,0,,"
+            "{\\an7\\pos(1200,600)\\clip(1100,500,1600,900)\\p1}m 0 0 l 200 0 200 200 0 200\n";
+        tr = parse(sc_res, strlen(sc_res));
+        CHECK(count_visible_pixels(ass_render_frame(ren, tr, 500, NULL), FRAME_W, FRAME_H) > 0,
+              "PlayRes != frame_size rect \\clip must NOT double-scale and cull visible glyph");
+        ass_free_track(tr);
+    }
+
+    // 3. Zoomed \p1 (viewport-clipped rasterization):
+    //    (a) Giant square strictly enclosing entire viewport -> every screen pixel filled
+    //    (b) Separate contour strictly in top-left (x < 0, y <= 0 touching y = 0)
+    //        next to an on-screen shape -> winding must NOT be corrupted!
+    {
+        char sc[4096];
+        snprintf(sc, sizeof(sc),
+                 "%sDialogue: 0,0:00:00.00,0:00:05.00,Draw,,0,0,0,,"
+                 "{\\an7\\pos(-500,-500)\\p1}m 0 0 l 2000 0 2000 2000 0 2000\n",
+                 hdr);
+        ASS_Track *tr = parse(sc, strlen(sc));
+        size_t vis = count_visible_pixels(ass_render_frame(ren, tr, 500, NULL), FRAME_W, FRAME_H);
+        CHECK(vis == (size_t) FRAME_W * FRAME_H,
+              "giant enclosing polygon must fill all %d pixels, got %zu",
+              FRAME_W * FRAME_H, vis);
+        ass_free_track(tr);
+
+        // Top-left triangle touching y == clip_y0 plus small on-screen square
+        snprintf(sc, sizeof(sc),
+                 "%sDialogue: 0,0:00:00.00,0:00:05.00,Draw,,0,0,0,,"
+                 "{\\an7\\pos(0,0)\\p1}"
+                 "m -1200 -800 l -900 -800 -1050 -1000 "
+                 "m -600 -64 l -200 -64 -400 -200 "
+                 "m 200 100 l 300 100 300 200 200 200 "
+                 "m 1500 1200 l 1600 1200 1600 1300 1500 1300\n",
+                 hdr);
+        tr = parse(sc, strlen(sc));
+        vis = count_visible_pixels(ass_render_frame(ren, tr, 500, NULL), FRAME_W, FRAME_H);
+        // Only the 100x100 square at (200,100)..(300,200) is on screen
+        CHECK(vis >= 9800 && vis <= 10400,
+              "clipped winding must not leak from off-screen contour (vis=%zu)", vis);
+        ass_free_track(tr);
+    }
+
+    // 4. Rotoscoped \clip + disjoint \clip/\iclip + FrameBatch dispatch parity
+    {
+        char sc[4096];
+        // Disjoint \clip -> 0 pixels
+        snprintf(sc, sizeof(sc),
+                 "%sDialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,"
+                 "{\\an7\\pos(300,200)\\clip(m 0 0 l 40 0 40 40 0 40)}Disjoint Clip\n",
+                 hdr);
+        ASS_Track *tr = parse(sc, strlen(sc));
+        CHECK(count_visible_pixels(ass_render_frame(ren, tr, 500, NULL), FRAME_W, FRAME_H) == 0,
+              "disjoint vector \\clip must produce 0 pixels");
+        ass_free_track(tr);
+
+        // Disjoint \iclip -> identical to unclipped
+        snprintf(sc, sizeof(sc),
+                 "%sDialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,"
+                 "{\\an7\\pos(300,200)\\iclip(m 0 0 l 40 0 40 40 0 40)}Disjoint Iclip\n",
+                 hdr);
+        char sc_ref[4096];
+        snprintf(sc_ref, sizeof(sc_ref),
+                 "%sDialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,"
+                 "{\\an7\\pos(300,200)}Disjoint Iclip\n",
+                 hdr);
+        ASS_Track *tr_ic = parse(sc, strlen(sc));
+        ASS_Track *tr_ref = parse(sc_ref, strlen(sc_ref));
+        ASS_Renderer *ren2 = new_renderer(library);
+        CHECK(same_images(ass_render_frame(ren, tr_ic, 500, NULL),
+                          ass_render_frame(ren2, tr_ref, 500, NULL)),
+              "disjoint vector \\iclip must match unclipped subtitle bit-for-bit");
+        ass_renderer_done(ren2);
+        ass_free_track(tr_ic);
+        ass_free_track(tr_ref);
+
+        // Windowed large \clip under FrameBatch dispatch vs serial must be bit-identical
+        char *clip = make_large_drawing(300, 0, 0, 620, 340);
+        size_t sz = strlen(hdr) + strlen(clip) * 2 + 1024;
+        char *sc_b = xmalloc(sz);
+        snprintf(sc_b, sz,
+                 "%s"
+                 "Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,"
+                 "{\\an2\\pos(320,330)\\blur2\\shad3\\clip(%s)}Batched Clip 1\n"
+                 "Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,"
+                 "{\\an2\\pos(320,260)\\blur2\\shad3\\iclip(%s)}Batched Iclip 2\n",
+                 hdr, clip, clip);
+        ASS_Track *ta = parse(sc_b, strlen(sc_b));
+        ASS_Track *tb = parse(sc_b, strlen(sc_b));
+        ASS_Renderer *ra = new_renderer(library);
+        ASS_Renderer *rb = new_renderer(library);
+        DispatchProbe probe = {0};
+        ass_set_frame_dispatch(rb, reverse_dispatch, &probe);
+        CHECK(same_images(ass_render_frame(ra, ta, 500, NULL),
+                          ass_render_frame(rb, tb, 500, NULL)),
+              "windowed vector \\clip/\\iclip under FrameBatch must match serial");
+        ass_renderer_done(ra);
+        ass_renderer_done(rb);
+        ass_free_track(ta);
+        ass_free_track(tb);
+        free(sc_b);
+        free(clip);
+    }
+
+    // 5. ass_drawing_parse command coverage & VSFilter edge cases
+    {
+        const struct {
+            const char *name;
+            const char *drawing;
+            int expect_nonzero;
+        } cases[] = {
+            { "basic_m_l", "m 10 10 l 110 10 110 110 10 110", 1 },
+            { "cubic_b_frac", "m 20.5 20.25 b 60.125 10.75 90.3333 40.6667 120.5 20.5 l 120 120 20 120", 1 },
+            { "bspline_s_p_c", "m 40 40 s 120 20 180 80 140 160 p 80 180 20 120 c", 1 },
+            { "move_nc_n_after_m", "m 10 10 n 50 50 l 150 50 150 150 50 150", 1 },
+            { "n_before_m_rejected", "n 50 50 m 10 10 l 110 10 110 110 10 110", 0 },
+            { "invalid_m_then_n_root", "m z n 50 50 l 150 50 150 150 50 150", 1 },
+            { "sci_notation_neg_plus", "m +1e1 1.0E+1 l 1.1e2 10 110 1.1e2 10 110", 1 },
+            { "partial_b_trailing_garbage", "m 10 10 l 90 10 90 90 10 90 b 1 2 3 4 ???", 1 },
+            { "p_lt3_ignored_ge3_used", "p 10 10 m 20 20 l 100 20 100 100 p 20 100 10 60", 1 },
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            char sc[2048];
+            snprintf(sc, sizeof(sc),
+                     "%sDialogue: 0,0:00:00.00,0:00:05.00,Draw,,0,0,0,,{\\an7\\pos(10,10)\\p1}%s\n",
+                     hdr, cases[i].drawing);
+            ASS_Track *tr = parse(sc, strlen(sc));
+            size_t vis = count_visible_pixels(ass_render_frame(ren, tr, 500, NULL), FRAME_W, FRAME_H);
+            if (cases[i].expect_nonzero)
+                CHECK(vis > 0, "drawing case %s expected visible pixels, got 0", cases[i].name);
+            else
+                CHECK(vis == 0, "drawing case %s expected 0 pixels, got %zu", cases[i].name, vis);
+            ass_free_track(tr);
+        }
+    }
+
+    // 6. >74 KB shared \clip in tags_cache + cached clip_outline across resize
+    //    (verifies 0 leaks/UAF under ASan when ass_reconfigure empties outline_cache).
+    {
+        char *big_clip = make_large_drawing(2600, 10, 10, 600, 320);
+        CHECK(strlen(big_clip) > 74000, "expected >74 KB clip drawing, got %zu", strlen(big_clip));
+        size_t one = strlen(big_clip) + 256;
+        size_t sz = strlen(hdr) + one * 6;
+        char *sc = xmalloc(sz);
+        size_t off = (size_t) snprintf(sc, sz, "%s", hdr);
+        for (int i = 0; i < 5; i++) {
+            off += (size_t) snprintf(sc + off, sz - off,
+                "Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,"
+                "{\\an7\\pos(%d,%d)\\t(0,2000,\\1c&H00FF00&)\\clip(%s)}Shared %d\n",
+                20 + i * 90, 40 + i * 50, big_clip, i);
+        }
+        ASS_Track *tr = parse(sc, off);
+        ASS_Renderer *rc = new_renderer(library);
+        for (int f = 0; f < 5; f++) {
+            ASS_Image *img = ass_render_frame(rc, tr, (long long) f * 200, NULL);
+            CHECK(count_visible_pixels(img, FRAME_W, FRAME_H) > 0,
+                  "74KB shared \\clip frame %d produced 0 pixels", f);
+        }
+        // Trigger ass_reconfigure() -> ass_cache_empty(outline_cache) while tags_cache holds refs
+        ass_set_frame_size(rc, 320, 180);
+        CHECK(count_visible_pixels(ass_render_frame(rc, tr, 600, NULL), 320, 180) > 0,
+              "74KB shared \\clip after resize produced 0 pixels");
+        ass_renderer_done(rc);
+        ass_free_track(tr);
+        free(sc);
+        free(big_clip);
+    }
+
+    ass_renderer_done(ren);
+}
+
 int main(int argc, char *argv[])
 {
     if (argc > 1)
@@ -2861,6 +3184,9 @@ int main(int argc, char *argv[])
     test_atlas_incremental_and_dedup();
     test_unsorted_and_watermark_event_blocks();
     test_mt_evcache_and_parallel_raster_iclip();
+    test_culling_drawing_and_tags_cache();
+
+    
 
     ass_renderer_done(renderer);
     ass_library_done(library);

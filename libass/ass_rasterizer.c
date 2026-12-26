@@ -238,6 +238,228 @@ static bool add_cubic(RasterizerData *rst, const ASS_Vector *pt)
 }
 
 
+static void min_quadratic(const ASS_Vector *pt, int outline_error,
+                          int32_t *min_x, int32_t *min_y)
+{
+    int32_t cmin_x = FFMIN(pt[0].x, FFMIN(pt[1].x, pt[2].x));
+    int32_t cmin_y = FFMIN(pt[0].y, FFMIN(pt[1].y, pt[2].y));
+    if (cmin_x >= *min_x && cmin_y >= *min_y)
+        return;
+
+    OutlineSegment seg;
+    segment_init(&seg, pt[0], pt[2], outline_error);
+    if (!segment_subdivide(&seg, pt[0], pt[1])) {
+        if (pt[0].x != pt[2].x || pt[0].y != pt[2].y) {
+            *min_x = FFMIN(*min_x, FFMIN(pt[0].x, pt[2].x));
+            *min_y = FFMIN(*min_y, FFMIN(pt[0].y, pt[2].y));
+        }
+        return;
+    }
+
+    ASS_Vector next[5];
+    next[1].x = pt[0].x + pt[1].x;
+    next[1].y = pt[0].y + pt[1].y;
+    next[3].x = pt[1].x + pt[2].x;
+    next[3].y = pt[1].y + pt[2].y;
+    next[2].x = (next[1].x + next[3].x + 2) >> 2;
+    next[2].y = (next[1].y + next[3].y + 2) >> 2;
+    next[1].x >>= 1;
+    next[1].y >>= 1;
+    next[3].x >>= 1;
+    next[3].y >>= 1;
+    next[0] = pt[0];
+    next[4] = pt[2];
+    min_quadratic(next, outline_error, min_x, min_y);
+    min_quadratic(next + 2, outline_error, min_x, min_y);
+}
+
+static void min_cubic(const ASS_Vector *pt, int outline_error,
+                      int32_t *min_x, int32_t *min_y)
+{
+    int32_t cmin_x = FFMIN(FFMIN(pt[0].x, pt[1].x), FFMIN(pt[2].x, pt[3].x));
+    int32_t cmin_y = FFMIN(FFMIN(pt[0].y, pt[1].y), FFMIN(pt[2].y, pt[3].y));
+    if (cmin_x >= *min_x && cmin_y >= *min_y)
+        return;
+
+    OutlineSegment seg;
+    segment_init(&seg, pt[0], pt[3], outline_error);
+    if (!segment_subdivide(&seg, pt[0], pt[1]) && !segment_subdivide(&seg, pt[0], pt[2])) {
+        if (pt[0].x != pt[3].x || pt[0].y != pt[3].y) {
+            *min_x = FFMIN(*min_x, FFMIN(pt[0].x, pt[3].x));
+            *min_y = FFMIN(*min_y, FFMIN(pt[0].y, pt[3].y));
+        }
+        return;
+    }
+
+    ASS_Vector next[7], center;
+    next[1].x = pt[0].x + pt[1].x;
+    next[1].y = pt[0].y + pt[1].y;
+    center.x = pt[1].x + pt[2].x + 2;
+    center.y = pt[1].y + pt[2].y + 2;
+    next[5].x = pt[2].x + pt[3].x;
+    next[5].y = pt[2].y + pt[3].y;
+    next[2].x = next[1].x + center.x;
+    next[2].y = next[1].y + center.y;
+    next[4].x = center.x + next[5].x;
+    next[4].y = center.y + next[5].y;
+    next[3].x = (next[2].x + next[4].x - 1) >> 3;
+    next[3].y = (next[2].y + next[4].y - 1) >> 3;
+    next[2].x >>= 2;
+    next[2].y >>= 2;
+    next[4].x >>= 2;
+    next[4].y >>= 2;
+    next[1].x >>= 1;
+    next[1].y >>= 1;
+    next[5].x >>= 1;
+    next[5].y >>= 1;
+    next[0] = pt[0];
+    next[6] = pt[3];
+    min_cubic(next, outline_error, min_x, min_y);
+    min_cubic(next + 3, outline_error, min_x, min_y);
+}
+
+void ass_rasterizer_outline_min(const RasterizerData *rst,
+                                const ASS_Outline *path,
+                                int32_t *min_x, int32_t *min_y)
+{
+    if (!path || !path->n_segments)
+        return;
+
+    const ASS_Vector *start = path->points, *cur = start;
+    for (size_t i = 0; i < path->n_segments; i++) {
+        int n = path->segments[i] & OUTLINE_COUNT_MASK;
+        const ASS_Vector *p0 = cur;
+        cur += n;
+        const ASS_Vector *end = cur;
+        if (path->segments[i] & OUTLINE_CONTOUR_END) {
+            end = start;
+            start = cur;
+        }
+        if (p0->x != end->x || p0->y != end->y) {
+            *min_x = FFMIN(*min_x, FFMIN(p0->x, end->x));
+            *min_y = FFMIN(*min_y, FFMIN(p0->y, end->y));
+        }
+    }
+
+    start = path->points;
+    cur = start;
+    for (size_t i = 0; i < path->n_segments; i++) {
+        int n = path->segments[i] & OUTLINE_COUNT_MASK;
+        cur += n;
+        const ASS_Vector *end = cur;
+        if (path->segments[i] & OUTLINE_CONTOUR_END) {
+            end = start;
+            start = cur;
+        }
+        if (n == OUTLINE_QUADRATIC_SPLINE) {
+            ASS_Vector p[3] = { cur[-2], cur[-1], *end };
+            int32_t cmin_x = FFMIN(p[0].x, FFMIN(p[1].x, p[2].x));
+            int32_t cmin_y = FFMIN(p[0].y, FFMIN(p[1].y, p[2].y));
+            if (cmin_x < *min_x || cmin_y < *min_y)
+                min_quadratic(p, rst->outline_error, min_x, min_y);
+        } else if (n == OUTLINE_CUBIC_SPLINE) {
+            ASS_Vector p[4] = { cur[-3], cur[-2], cur[-1], *end };
+            int32_t cmin_x = FFMIN(FFMIN(p[0].x, p[1].x), FFMIN(p[2].x, p[3].x));
+            int32_t cmin_y = FFMIN(FFMIN(p[0].y, p[1].y), FFMIN(p[2].y, p[3].y));
+            if (cmin_x < *min_x || cmin_y < *min_y)
+                min_cubic(p, rst->outline_error, min_x, min_y);
+        }
+    }
+}
+
+bool ass_rasterizer_set_outline_clipped(RasterizerData *rst,
+                                        const ASS_Outline *path, bool extra,
+                                        int32_t clip_x0, int32_t clip_y0,
+                                        int32_t clip_x1, int32_t clip_y1)
+{
+    if (!extra) {
+        rectangle_reset(&rst->bbox);
+        rst->n_first = 0;
+    }
+    rst->size[0] = rst->n_first;
+
+#ifndef NDEBUG
+    for (size_t i = 0; i < path->n_points; i++)
+        assert(vec_in_range(path->points[i], OUTLINE_MAX));
+#endif
+
+    ASS_Vector *start = path->points, *cur = start;
+    for (size_t i = 0; i < path->n_segments; i++) {
+        int n = path->segments[i] & OUTLINE_COUNT_MASK;
+        cur += n;
+
+        ASS_Vector *end = cur, p[4];
+        if (path->segments[i] & OUTLINE_CONTOUR_END) {
+            end = start;
+            start = cur;
+        }
+
+        switch (n) {
+        case OUTLINE_LINE_SEGMENT: {
+            ASS_Vector a = cur[-1], b = *end;
+            if (FFMIN(a.x, b.x) >= clip_x1 || FFMIN(a.y, b.y) >= clip_y1 ||
+                FFMAX(a.x, b.x) <= clip_x0)
+                break;
+            if (!add_line(rst, a, b))
+                return false;
+            break;
+        }
+        case OUTLINE_QUADRATIC_SPLINE: {
+            p[0] = cur[-2];
+            p[1] = cur[-1];
+            p[2] = *end;
+            int32_t min_x = FFMIN(p[0].x, FFMIN(p[1].x, p[2].x));
+            int32_t max_x = FFMAX(p[0].x, FFMAX(p[1].x, p[2].x));
+            int32_t min_y = FFMIN(p[0].y, FFMIN(p[1].y, p[2].y));
+            int32_t max_y = FFMAX(p[0].y, FFMAX(p[1].y, p[2].y));
+            if (min_x >= clip_x1 || min_y >= clip_y1 || max_x <= clip_x0)
+                break;
+            if (max_y <= clip_y0) {
+                if (!add_line(rst, p[0], p[2]))
+                    return false;
+                break;
+            }
+            if (!add_quadratic(rst, p))
+                return false;
+            break;
+        }
+        case OUTLINE_CUBIC_SPLINE: {
+            p[0] = cur[-3];
+            p[1] = cur[-2];
+            p[2] = cur[-1];
+            p[3] = *end;
+            int32_t min_x = FFMIN(FFMIN(p[0].x, p[1].x), FFMIN(p[2].x, p[3].x));
+            int32_t max_x = FFMAX(FFMAX(p[0].x, p[1].x), FFMAX(p[2].x, p[3].x));
+            int32_t min_y = FFMIN(FFMIN(p[0].y, p[1].y), FFMIN(p[2].y, p[3].y));
+            int32_t max_y = FFMAX(FFMAX(p[0].y, p[1].y), FFMAX(p[2].y, p[3].y));
+            if (min_x >= clip_x1 || min_y >= clip_y1 || max_x <= clip_x0)
+                break;
+            if (max_y <= clip_y0) {
+                if (!add_line(rst, p[0], p[3]))
+                    return false;
+                break;
+            }
+            if (!add_cubic(rst, p))
+                return false;
+            break;
+        }
+        default:
+            return false;
+        }
+    }
+    assert(start == cur && (!cur || cur == path->points + path->n_points));
+
+    for (size_t k = rst->n_first; k < rst->size[0]; k++) {
+        struct segment *line = &rst->linebuf[0][k];
+        rectangle_update(&rst->bbox,
+                         line->x_min, line->y_min,
+                         line->x_max, line->y_max);
+    }
+    if (!extra)
+        rst->n_first = rst->size[0];
+    return true;
+}
+
 bool ass_rasterizer_set_outline(RasterizerData *rst,
                                 const ASS_Outline *path, bool extra)
 {
@@ -746,6 +968,7 @@ bool ass_rasterizer_fill(const BitmapEngine *engine, RasterizerData *rst,
                             rst->linebuf[1], n_unused,
                             rst->linebuf[0], n_lines,
                             winding, 0);
+        winding[0] = winding[1] = 0;
     }
     if (rst->bbox.y_min <= 0) {
         polyline_split_vert(rst->linebuf[0], n_lines,
