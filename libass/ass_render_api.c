@@ -166,6 +166,12 @@ void ass_set_fonts(ASS_Renderer *priv, const char *default_font,
     ass_cache_empty(priv->cache.font_cache);
     ass_cache_empty(priv->cache.metrics_cache);
 
+    if (priv->fontselect &&
+        ass_fontselect_try_update(priv->fontselect, &priv->num_emfonts,
+                                  default_family, default_font, config, dfp)) {
+        return;
+    }
+
     if (priv->fontselect)
         ass_fontselect_free(priv->fontselect);
     priv->fontselect = ass_fontselect_init(priv->library, priv->ftlibrary,

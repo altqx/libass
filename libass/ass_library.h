@@ -42,6 +42,7 @@ struct ass_library {
 
     ASS_Fontdata *fontdata;
     size_t num_fontdata;
+    uint32_t fontdata_generation;
     void (*msg_callback)(int, const char *, va_list, void *);
     void *msg_callback_data;
 

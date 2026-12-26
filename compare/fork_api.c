@@ -37,6 +37,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <unistd.h>
+#endif
 
 #include "ass.h"
 
@@ -1443,6 +1448,978 @@ static void test_core_perf_invariants(void)
     free(sbuf);
 }
 
+typedef struct {
+    int missing_count;
+    int face_opened_count;
+    char last_path[1024];
+    int last_stage;
+} FontDiagProbe;
+
+static void diag_on_selected(void *data, const ASS_FontSelection *sel)
+{
+    FontDiagProbe *p = data;
+    p->last_stage = sel->stage;
+    if (sel->path)
+        snprintf(p->last_path, sizeof(p->last_path), "%s", sel->path);
+    else if (sel->display_name)
+        snprintf(p->last_path, sizeof(p->last_path), "%s", sel->display_name);
+    else
+        p->last_path[0] = '\0';
+}
+
+static void diag_on_face_opened(void *data, int uid, long face_index, long num_faces,
+                                const char *ps_name, int n_coords, const double *coords)
+{
+    (void) uid; (void) face_index; (void) num_faces;
+    (void) ps_name; (void) n_coords; (void) coords;
+    FontDiagProbe *p = data;
+    p->face_opened_count++;
+}
+
+static void diag_on_glyph_missing(void *data, uint32_t code, const char *family,
+                                  unsigned bold, unsigned italic)
+{
+    (void) code; (void) family; (void) bold; (void) italic;
+    FontDiagProbe *p = data;
+    p->missing_count++;
+}
+
+static int write_file_bytes(const char *path, const char *data, size_t size)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f)
+        return 0;
+    size_t n = fwrite(data, 1, size, f);
+    fclose(f);
+    return n == size;
+}
+
+#ifndef _WIN32
+static void bump_mtime(const char *path, long step)
+{
+    static long base_sec = 0;
+    struct stat st;
+    if (stat(path, &st) != 0)
+        return;
+    if (!base_sec)
+        base_sec = (long) st.st_mtime - 200;
+    base_sec += step;
+    struct timeval tv[2];
+    tv[0].tv_sec = base_sec;
+    tv[0].tv_usec = 0;
+    tv[1].tv_sec = base_sec;
+    tv[1].tv_usec = 0;
+    (void) utimes(path, tv);
+}
+#endif
+
+static void test_fontselect_and_faces(void)
+{
+    // 1. Shared FT_Face / hb_font_t across 24 styles + default_font path + cmap/symbol fonts
+    {
+        size_t f1_sz = 0;
+        char *f1 = read_file(srcdir, "compare/test/font1.ttf", &f1_sz);
+        CHECK(f1 != NULL, "read font1.ttf");
+
+        char def_path[4096];
+        snprintf(def_path, sizeof(def_path), "%s/compare/test/font1.ttf", srcdir);
+
+        ASS_Library *lib = ass_library_init();
+        ass_set_message_cb(lib, msg_callback, NULL);
+        CHECK(load_fonts(lib), "load_fonts for shared face test");
+
+        ASS_Renderer *r = ass_renderer_init(lib);
+        ass_set_frame_size(r, FRAME_W, FRAME_H);
+        ass_set_storage_size(r, FRAME_W, FRAME_H);
+        ass_set_fonts(r, def_path, "Noto Sans", ASS_FONTPROVIDER_NONE, NULL, 0);
+
+        size_t cap = 32768;
+        char *buf = xmalloc(cap);
+        size_t pos = (size_t) snprintf(buf, cap,
+            "[Script Info]\nPlayResX: 640\nPlayResY: 360\n"
+            "[V4+ Styles]\n"
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+            "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+            "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+            "MarginL, MarginR, MarginV, Encoding\n");
+        for (int i = 0; i < 24; i++) {
+            const char *fn = (i % 3 == 0) ? "Noto Sans" :
+                             (i % 3 == 1) ? "nOtO sAnS" : "NoSuchFallbackFamily";
+            pos += (size_t) snprintf(buf + pos, cap - pos,
+                "Style: St%d,%s,%d,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
+                "%d,%d,0,0,100,100,0,0,1,1,0,7,10,10,10,1\n",
+                i, fn, 16 + (i % 5) * 4, (i % 2) ? -1 : 0, (i % 4 >= 2) ? -1 : 0);
+        }
+        pos += (size_t) snprintf(buf + pos, cap - pos,
+            "[Events]\n"
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n");
+        for (int i = 0; i < 24; i++) {
+            pos += (size_t) snprintf(buf + pos, cap - pos,
+                "Dialogue: 0,0:00:00.00,0:00:02.00,St%d,,0,0,0,,{\\pos(%d,%d)}SharedFace %d\n",
+                i, 10 + (i % 4) * 150, 10 + (i / 4) * 55, i);
+        }
+
+        ASS_Track *tr = ass_read_memory(lib, buf, pos, NULL);
+        CHECK(tr != NULL, "parse multi-style shared face script");
+        uint64_t h1 = render_hash(r, tr, 500);
+        CHECK(h1 != hash_frame(NULL), "multi-style shared face rendered non-empty frame");
+
+        // Re-init default_font path to NULL and back to def_path (exercises uid==0 shared slot reset)
+        ass_set_fonts(r, NULL, "Noto Sans", ASS_FONTPROVIDER_NONE, NULL, 0);
+        uint64_t h_null_def = render_hash(r, tr, 500);
+        CHECK(h_null_def != hash_frame(NULL), "render after clearing default_font");
+        ass_set_fonts(r, def_path, "Noto Sans", ASS_FONTPROVIDER_NONE, NULL, 0);
+        uint64_t h2 = render_hash(r, tr, 500);
+        CHECK(h1 == h2, "shared face re-init parity");
+
+        // Also check symbol/arabic cmap parity across repeated renders (matching new_renderer's NULL defaults)
+        ass_set_fonts(r, NULL, NULL, ASS_FONTPROVIDER_NONE, NULL, 0);
+        uint64_t expected[64];
+        render_with_library(library, renderer, NULL, expected, "ref cmap");
+        render_with_library(lib, r, expected, NULL, "shared face cmap pass 1");
+        render_with_library(lib, r, expected, NULL, "shared face cmap pass 2");
+
+        ass_free_track(tr);
+        ass_renderer_done(r);
+        ass_library_done(lib);
+        free(buf);
+        free(f1);
+    }
+
+    // 2. Incremental ass_set_fonts after ass_add_font AND full-rebuild fallback after ass_clear_fonts
+    {
+        uint64_t expected[64];
+        render_with_library(library, renderer, NULL, expected, "all fonts upfront");
+
+        ASS_Library *lib = ass_library_init();
+        ass_set_message_cb(lib, msg_callback, NULL);
+        ASS_Renderer *r = ass_renderer_init(lib);
+        ass_set_frame_size(r, FRAME_W, FRAME_H);
+        ass_set_storage_size(r, FRAME_W, FRAME_H);
+        ass_set_fonts(r, NULL, "Noto Sans CJK KR", ASS_FONTPROVIDER_NONE, NULL, 0);
+
+        // Add fonts incrementally one by one, calling ass_set_fonts after each
+        for (size_t i = 0; i < N_FONTS; i++) {
+            size_t sz = 0;
+            char *data = read_file(srcdir, font_files[i], &sz);
+            CHECK(data != NULL, "read %s", font_files[i]);
+            ass_add_font(lib, font_files[i], data, (int) sz);
+            free(data);
+            ass_set_fonts(r, NULL, NULL, ASS_FONTPROVIDER_NONE, NULL, 0);
+        }
+        render_with_library(lib, r, expected, NULL, "incremental ass_set_fonts wave");
+
+        // Now clear fonts and add ONLY font1.ttf -> fontdata_generation must trigger full rebuild
+        const char *test_sub =
+            "[Script Info]\nPlayResX: 320\nPlayResY: 240\n"
+            "[V4+ Styles]\n"
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+            "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+            "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+            "MarginL, MarginR, MarginV, Encoding\n"
+            "Style: S,Noto Sans,24,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
+            "0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n"
+            "[Events]\n"
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            "Dialogue: 0,0:00:00.00,0:00:02.00,S,,0,0,0,,Hello Clear\n";
+        ASS_Track *tr = ass_read_memory(lib, (char *) test_sub, strlen(test_sub), NULL);
+        uint64_t h_before_clear = render_hash(r, tr, 500);
+
+        ass_clear_fonts(lib);
+        // Add N_FONTS copies of font1.ttf so num_fontdata == old num_emfonts, proving
+        // fontdata_generation (not just num_fontdata < num_emfonts) forces rebuild!
+        size_t f1_sz = 0;
+        char *f1 = read_file(srcdir, "compare/test/font1.ttf", &f1_sz);
+        for (size_t i = 0; i < N_FONTS; i++)
+            ass_add_font(lib, "only_font1.ttf", f1, (int) f1_sz);
+        free(f1);
+        ass_set_fonts(r, NULL, NULL, ASS_FONTPROVIDER_NONE, NULL, 0);
+        uint64_t h_after_clear = render_hash(r, tr, 500);
+
+        // Compare against a fresh renderer with only font1.ttf
+        ASS_Library *lib_ref = ass_library_init();
+        ass_set_message_cb(lib_ref, msg_callback, NULL);
+        f1 = read_file(srcdir, "compare/test/font1.ttf", &f1_sz);
+        ass_add_font(lib_ref, "only_font1.ttf", f1, (int) f1_sz);
+        free(f1);
+        ASS_Renderer *r_ref = new_renderer(lib_ref);
+        ASS_Track *tr_ref = ass_read_memory(lib_ref, (char *) test_sub, strlen(test_sub), NULL);
+        uint64_t h_ref = render_hash(r_ref, tr_ref, 500);
+
+        CHECK(h_before_clear != h_after_clear, "ass_clear_fonts must drop old Noto Sans");
+        CHECK(h_after_clear == h_ref, "ass_clear_fonts full-rebuild parity");
+
+        ass_free_track(tr_ref);
+        ass_renderer_done(r_ref);
+        ass_library_done(lib_ref);
+        ass_free_track(tr);
+        ass_renderer_done(r);
+        ass_library_done(lib);
+    }
+
+    // 3. Growable missing-glyph hash set (>600 unique missing CJK codepoints + epoch reset)
+    {
+        ASS_Library *lib = ass_library_init();
+        ass_set_message_cb(lib, msg_callback, NULL);
+        FontDiagProbe probe = {0};
+        ASS_FontDiagnostics diag = {
+            .version = ASS_FONT_DIAGNOSTICS_VERSION,
+            .glyph_missing = diag_on_glyph_missing,
+        };
+        ass_set_font_diagnostics(lib, &diag, &probe);
+
+        size_t noto_sz = 0;
+        char *noto = read_file(srcdir, "compare/fork-test/noto-sans-subset.ttf", &noto_sz);
+        ass_add_font(lib, "noto-sans-subset.ttf", noto, (int) noto_sz);
+        free(noto);
+
+        ASS_Renderer *r = ass_renderer_init(lib);
+        ass_set_frame_size(r, FRAME_W, FRAME_H);
+        ass_set_storage_size(r, FRAME_W, FRAME_H);
+        ass_set_fonts(r, NULL, "Noto Sans CJK KR", ASS_FONTPROVIDER_NONE, NULL, 0);
+
+        // Build script with 600 unique CJK codepoints U+4E00..U+5057 (plus Hangul U+AC00 present in CJK KR subset)
+        size_t cap = 16384;
+        char *sbuf = xmalloc(cap);
+        size_t pos = (size_t) snprintf(sbuf, cap,
+            "[Script Info]\nPlayResX: 320\nPlayResY: 240\n"
+            "[V4+ Styles]\n"
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+            "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+            "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+            "MarginL, MarginR, MarginV, Encoding\n"
+            "Style: Default,Noto Sans,20,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
+            "0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n"
+            "[Events]\n"
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            "Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,");
+        // 600 unique missing CJK codepoints
+        for (int c = 0; c < 600; c++) {
+            uint32_t cp = 0x4E00u + (uint32_t) c;
+            sbuf[pos++] = (char) (0xE0 | (cp >> 12));
+            sbuf[pos++] = (char) (0x80 | ((cp >> 6) & 0x3F));
+            sbuf[pos++] = (char) (0x80 | (cp & 0x3F));
+        }
+        // Plus Hangul 한 (U+D55C) which is in noto-sans-cjk-kr-subset.otf
+        uint32_t hangul = 0xD55Cu;
+        sbuf[pos++] = (char) (0xE0 | (hangul >> 12));
+        sbuf[pos++] = (char) (0x80 | ((hangul >> 6) & 0x3F));
+        sbuf[pos++] = (char) (0x80 | (hangul & 0x3F));
+        sbuf[pos++] = '\n';
+        sbuf[pos] = '\0';
+
+        ASS_Track *tr = ass_read_memory(lib, sbuf, pos, NULL);
+        CHECK(tr != NULL, "parse 600 missing CJK script");
+
+        // Frame 1: cold misses populate growable set (>512 -> grows to 1024+)
+        probe.missing_count = 0;
+        ass_render_frame(r, tr, 500, NULL);
+        int miss1 = probe.missing_count;
+        CHECK(miss1 >= 600, "expected >=600 missing glyphs on frame 1, got %d", miss1);
+
+        // Force re-shape via resize -> Frame 2 hits cached missing set (must still report same misses!)
+        ass_set_frame_size(r, 320, 240);
+        probe.missing_count = 0;
+        ass_render_frame(r, tr, 500, NULL);
+        int miss2 = probe.missing_count;
+        CHECK(miss2 == miss1, "missing_cache hit parity: frame1=%d frame2=%d", miss1, miss2);
+
+        // Now add CJK KR font WITHOUT calling ass_set_fonts -> epoch bump must clear missing_cache
+        // so Hangul U+AC00 is found on next render!
+        size_t cjk_sz = 0;
+        char *cjk = read_file(srcdir, "compare/fork-test/noto-sans-cjk-kr-subset.otf", &cjk_sz);
+        ass_add_font(lib, "noto-sans-cjk-kr-subset.otf", cjk, (int) cjk_sz);
+        free(cjk);
+        ass_set_frame_size(r, FRAME_W, FRAME_H);
+        probe.missing_count = 0;
+        ass_render_frame(r, tr, 500, NULL);
+        CHECK(probe.missing_count < miss1,
+              "epoch reset did not clear missing_cache after adding CJK font (before=%d after=%d)",
+              miss1, probe.missing_count);
+
+        ass_free_track(tr);
+        ass_renderer_done(r);
+        ass_library_done(lib);
+        free(sbuf);
+    }
+
+    // 4. O(1) font-name hash tie-breaking parity & case-insensitive lookup
+    {
+        ASS_Library *lib = ass_library_init();
+        ass_set_message_cb(lib, msg_callback, NULL);
+        FontDiagProbe probe = {0};
+        ASS_FontDiagnostics diag = {
+            .version = ASS_FONT_DIAGNOSTICS_VERSION,
+            .selected = diag_on_selected,
+            .face_opened = diag_on_face_opened,
+        };
+        ass_set_font_diagnostics(lib, &diag, &probe);
+
+        // Add font1.ttf twice, then font2.otf, then noto-sans-subset.ttf
+        size_t f1_sz = 0, f2_sz = 0, noto_sz = 0;
+        char *f1 = read_file(srcdir, "compare/test/font1.ttf", &f1_sz);
+        char *f2 = read_file(srcdir, "compare/test/font2.otf", &f2_sz);
+        char *noto = read_file(srcdir, "compare/fork-test/noto-sans-subset.ttf", &noto_sz);
+        for (int i = 0; i < 16; i++) {
+            char nm[64];
+            snprintf(nm, sizeof(nm), "dup_f1_%d.ttf", i);
+            ass_add_font(lib, nm, f1, (int) f1_sz);
+        }
+        ass_add_font(lib, "font2.otf", f2, (int) f2_sz);
+        ass_add_font(lib, "noto.ttf", noto, (int) noto_sz);
+        free(f1);
+        free(f2);
+        free(noto);
+
+        ASS_Renderer *r = ass_renderer_init(lib);
+        ass_set_frame_size(r, FRAME_W, FRAME_H);
+        ass_set_storage_size(r, FRAME_W, FRAME_H);
+        ass_set_fonts(r, NULL, "Noto Sans CJK KR", ASS_FONTPROVIDER_NONE, NULL, 0);
+        const char *ci_script =
+            "[Script Info]\nPlayResX: 320\nPlayResY: 240\n"
+            "[V4+ Styles]\n"
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+            "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+            "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+            "MarginL, MarginR, MarginV, Encoding\n"
+            "Style: A,NOTO SANS,24,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
+            "0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n"
+            "Style: B,noto sans,24,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
+            "0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n"
+            "[Events]\n"
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            "Dialogue: 0,0:00:00.00,0:00:02.00,A,,0,0,0,,CaseTest\n"
+            "Dialogue: 0,0:00:02.00,0:00:04.00,B,,0,0,0,,CaseTest\n";
+        ASS_Track *tr = ass_read_memory(lib, (char *) ci_script, strlen(ci_script), NULL);
+        uint64_t ha = render_hash(r, tr, 500);
+        uint64_t hb = render_hash(r, tr, 2500);
+        CHECK(ha == hb && ha != hash_frame(NULL), "case-insensitive hash lookup parity");
+        CHECK(probe.face_opened_count >= 2, "face_opened diagnostic fired for shared faces");
+
+        ass_free_track(tr);
+        ass_renderer_done(r);
+        ass_library_done(lib);
+    }
+
+#ifndef _WIN32
+    // 5. Incremental Fontconfig: new file, subdir file, modified file fallback, deleted file fallback, new subdir fallback
+    {
+        ASS_DefaultFontProvider *provs = NULL;
+        size_t n_provs = 0;
+        int has_fc = 0;
+        ass_get_available_font_providers(library, &provs, &n_provs);
+        for (size_t i = 0; i < n_provs; i++)
+            if (provs[i] == ASS_FONTPROVIDER_FONTCONFIG)
+                has_fc = 1;
+        free(provs);
+
+        if (has_fc) {
+            char tmpl[] = "/tmp/libass_fc_test_XXXXXX";
+            char *root = mkdtemp(tmpl);
+            CHECK(root != NULL, "mkdtemp for fontconfig test");
+            if (root) {
+                char dir_a[256], dir_sub[280], dir_newsub[280], conf_path[280];
+                char p_f1[320], p_f2[320], p_noto[320], p_newsub_noto[320];
+                snprintf(dir_a, sizeof(dir_a), "%s/fonts", root);
+                snprintf(dir_sub, sizeof(dir_sub), "%s/sub", dir_a);
+                snprintf(dir_newsub, sizeof(dir_newsub), "%s/newsub", dir_a);
+                snprintf(conf_path, sizeof(conf_path), "%s/fonts.conf", root);
+                snprintf(p_f1, sizeof(p_f1), "%s/f1.ttf", dir_a);
+                snprintf(p_f2, sizeof(p_f2), "%s/f2.otf", dir_a);
+                snprintf(p_noto, sizeof(p_noto), "%s/noto.ttf", dir_sub);
+                snprintf(p_newsub_noto, sizeof(p_newsub_noto), "%s/noto2.ttf", dir_newsub);
+
+                CHECK(mkdir(dir_a, 0700) == 0 && mkdir(dir_sub, 0700) == 0,
+                      "mkdir fc temp dirs");
+
+                // Point cachedir at a non-writable/non-existent path so Fontconfig scans
+                // live directory contents without same-second disk-cache staleness.
+                char conf_xml[2048];
+                snprintf(conf_xml, sizeof(conf_xml),
+                    "<?xml version=\"1.0\"?>\n"
+                    "<!DOCTYPE fontconfig SYSTEM \"fonts.dtd\">\n"
+                    "<fontconfig>\n"
+                    "  <dir>%s</dir>\n"
+                    "  <dir>%s</dir>\n"
+                    "  <cachedir>%s/nonexistent_cache/nested</cachedir>\n"
+                    "</fontconfig>\n",
+                    dir_sub, dir_a, root);
+                CHECK(write_file_bytes(conf_path, conf_xml, strlen(conf_xml)), "write fonts.conf");
+
+                size_t f1_sz = 0, f2_sz = 0, noto_sz = 0;
+                char *f1 = read_file(srcdir, "compare/test/font1.ttf", &f1_sz);
+                char *f2 = read_file(srcdir, "compare/test/font2.otf", &f2_sz);
+                char *noto = read_file(srcdir, "compare/fork-test/noto-sans-subset.ttf", &noto_sz);
+                CHECK(write_file_bytes(p_f1, f1, f1_sz), "write initial f1.ttf");
+
+                ASS_Library *lib = ass_library_init();
+                ass_set_message_cb(lib, msg_callback, NULL);
+                ASS_Renderer *r = ass_renderer_init(lib);
+                ass_set_frame_size(r, FRAME_W, FRAME_H);
+                ass_set_storage_size(r, FRAME_W, FRAME_H);
+                ass_set_fonts(r, NULL, NULL, ASS_FONTPROVIDER_FONTCONFIG, conf_path, 1);
+
+                const char *fc_sub =
+                    "[Script Info]\nPlayResX: 320\nPlayResY: 240\n"
+                    "[V4+ Styles]\n"
+                    "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+                    "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+                    "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+                    "MarginL, MarginR, MarginV, Encoding\n"
+                    "Style: S,Noto Sans,24,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
+                    "0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n"
+                    "[Events]\n"
+                    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+                    "Dialogue: 0,0:00:00.00,0:00:02.00,S,,0,0,0,,Fontconfig Test\n";
+                ASS_Track *tr = ass_read_memory(lib, (char *) fc_sub, strlen(fc_sub), NULL);
+                uint64_t h_only_f1 = render_hash(r, tr, 500);
+
+                // 5a. Add f2.otf incrementally in dir_a
+                CHECK(write_file_bytes(p_f2, f2, f2_sz), "write f2.otf");
+                bump_mtime(dir_a, 2);
+                ass_set_fonts(r, NULL, NULL, ASS_FONTPROVIDER_FONTCONFIG, conf_path, 1);
+
+                // 5b. Add noto.ttf incrementally in subdir dir_sub
+                CHECK(write_file_bytes(p_noto, noto, noto_sz), "write noto.ttf in subdir");
+                bump_mtime(dir_sub, 2);
+                ass_set_fonts(r, NULL, NULL, ASS_FONTPROVIDER_FONTCONFIG, conf_path, 1);
+                uint64_t h_with_noto = render_hash(r, tr, 500);
+                CHECK(h_with_noto != h_only_f1, "incremental fc add in subdir must pick up Noto Sans");
+
+                // Verify parity vs fresh Fontconfig renderer
+                {
+                    ASS_Library *lref = ass_library_init();
+                    ass_set_message_cb(lref, msg_callback, NULL);
+                    ASS_Renderer *rref = ass_renderer_init(lref);
+                    ass_set_frame_size(rref, FRAME_W, FRAME_H);
+                    ass_set_storage_size(rref, FRAME_W, FRAME_H);
+                    ass_set_fonts(rref, NULL, NULL, ASS_FONTPROVIDER_FONTCONFIG, conf_path, 1);
+                    ASS_Track *tref = ass_read_memory(lref, (char *) fc_sub, strlen(fc_sub), NULL);
+                    CHECK(render_hash(rref, tref, 500) == h_with_noto,
+                          "incremental fc add parity vs fresh fc renderer");
+                    ass_free_track(tref);
+                    ass_renderer_done(rref);
+                    ass_library_done(lref);
+                }
+
+                // 5c. Overwrite noto.ttf with f1.ttf (different size -> triggers full rebuild fallback)
+                CHECK(write_file_bytes(p_noto, f1, f1_sz), "overwrite noto.ttf with f1");
+                bump_mtime(dir_sub, 2);
+                ass_set_fonts(r, NULL, NULL, ASS_FONTPROVIDER_FONTCONFIG, conf_path, 1);
+                uint64_t h_after_mod = render_hash(r, tr, 500);
+                CHECK(h_after_mod != h_with_noto, "modified fc file must trigger full rebuild");
+
+                // 5d. Delete f2.otf and noto.ttf -> triggers full rebuild fallback
+                unlink(p_f2);
+                unlink(p_noto);
+                bump_mtime(dir_a, 2);
+                bump_mtime(dir_sub, 2);
+                ass_set_fonts(r, NULL, NULL, ASS_FONTPROVIDER_FONTCONFIG, conf_path, 1);
+                uint64_t h_after_del = render_hash(r, tr, 500);
+                CHECK(h_after_del == h_only_f1, "deleted fc files must match initial state");
+
+                // 5e. Create new subdirectory + add noto2.ttf -> triggers full rebuild fallback
+                CHECK(mkdir(dir_newsub, 0700) == 0, "mkdir newsub");
+                CHECK(write_file_bytes(p_newsub_noto, noto, noto_sz), "write noto2.ttf in newsub");
+                bump_mtime(dir_a, 2);
+                bump_mtime(dir_newsub, 2);
+                ass_set_fonts(r, NULL, NULL, ASS_FONTPROVIDER_FONTCONFIG, conf_path, 1);
+                uint64_t h_after_newsub = render_hash(r, tr, 500);
+                CHECK(h_after_newsub == h_with_noto, "new subdir in fc must trigger full rebuild");
+
+                ass_free_track(tr);
+                ass_renderer_done(r);
+                ass_library_done(lib);
+                free(f1);
+                free(f2);
+                free(noto);
+
+                unlink(p_newsub_noto);
+                rmdir(dir_newsub);
+                unlink(p_f1);
+                rmdir(dir_sub);
+                rmdir(dir_a);
+                unlink(conf_path);
+                // Clean any fontconfig cache files inside dir_cache before rmdir
+                char rm_cmd[768];
+                snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", root);
+                (void) system(rm_cmd);
+            }
+        }
+    }
+#endif
+}
+
+static void test_readorder_hybrid_set(void)
+{
+    const char *hdr =
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 640\nPlayResY: 360\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+        "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+        "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+        "MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Aileron,24,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
+        "0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
+
+    ASS_Track *t = ass_new_track(library);
+    ass_process_codec_private(t, hdr, (int) strlen(hdr));
+    ass_set_check_readorder(t, 1);
+
+    // 1. Sparse ReadOrder goes into hash set first, then bitmap grows past it
+    //    and migrates it; replaying the sparse ID must still be detected as duplicate!
+    const char *sparse_10k = "10000,0,Default,,0,0,0,,Sparse10k";
+    ass_process_chunk(t, sparse_10k, (int) strlen(sparse_10k), 1000, 1000);
+    CHECK(t->n_events == 1, "ro sparse insert: n=%d", t->n_events);
+    ass_process_chunk(t, sparse_10k, (int) strlen(sparse_10k), 1000, 1000);
+    CHECK(t->n_events == 1, "ro sparse immediate dup: n=%d", t->n_events);
+
+    char chunk[256];
+    for (int i = 0; i < 3000; i++) {
+        int n = snprintf(chunk, sizeof(chunk), "%d,0,Default,,0,0,0,,Seq %d", i, i);
+        ass_process_chunk(t, chunk, n, (long long) i * 100, 500);
+    }
+    // Trigger bitmap expansion past 10000 (n_events > 3000 => sparse_limit > 12000)
+    const char *id_11k = "11000,0,Default,,0,0,0,,Id11k";
+    ass_process_chunk(t, id_11k, (int) strlen(id_11k), 500000, 1000);
+    CHECK(t->n_events == 3002, "ro after bitmap growth: n=%d", t->n_events);
+    // Replay 10000 after migration to bitmap
+    ass_process_chunk(t, sparse_10k, (int) strlen(sparse_10k), 1000, 1000);
+    CHECK(t->n_events == 3002, "ro migrated 10000 dup missed: n=%d", t->n_events);
+
+    // 2. Negative and >= 80M ReadOrders + INT_MIN + duplicate replays
+    const int special_ids[] = { -1, -999999, INT_MIN, 80000000, 123456789, INT_MAX };
+    for (size_t i = 0; i < sizeof(special_ids) / sizeof(special_ids[0]); i++) {
+        int n = snprintf(chunk, sizeof(chunk), "%d,0,Default,,0,0,0,,Spec %zu",
+                         special_ids[i], i);
+        ass_process_chunk(t, chunk, n, 600000 + (long long) i * 100, 1000);
+    }
+    CHECK(t->n_events == 3008, "ro special ids insert: n=%d", t->n_events);
+    for (size_t i = 0; i < sizeof(special_ids) / sizeof(special_ids[0]); i++) {
+        int n = snprintf(chunk, sizeof(chunk), "%d,0,Default,,0,0,0,,Spec %zu",
+                         special_ids[i], i);
+        ass_process_chunk(t, chunk, n, 600000 + (long long) i * 100, 1000);
+    }
+    CHECK(t->n_events == 3008, "ro special ids dup replay: n=%d", t->n_events);
+
+    // 3. Malformed chunk must NOT poison the ReadOrder set
+    const char *bad_chunk = "77777777,0,Default";
+    ass_process_chunk(t, bad_chunk, (int) strlen(bad_chunk), 700000, 1000);
+    CHECK(t->n_events == 3008, "ro malformed chunk accepted: n=%d", t->n_events);
+    const char *good_same_ro = "77777777,0,Default,,0,0,0,,GoodAfterBad";
+    ass_process_chunk(t, good_same_ro, (int) strlen(good_same_ro), 700000, 1000);
+    CHECK(t->n_events == 3009, "ro good chunk after malformed rejected: n=%d", t->n_events);
+
+    // 4. Long chunk (> 1024 byte stack buffer)
+    char *long_chunk = xmalloc(2200);
+    int lp = snprintf(long_chunk, 2200, "90000001,0,Default,,0,0,0,,");
+    memset(long_chunk + lp, 'A', 1500);
+    long_chunk[lp + 1500] = '\0';
+    ass_process_chunk(t, long_chunk, lp + 1500, 800000, 1000);
+    CHECK(t->n_events == 3010 && (int) strlen(t->events[3009].Text) == 1500,
+          "ro long chunk: n=%d", t->n_events);
+    ass_process_chunk(t, long_chunk, lp + 1500, 800000, 1000);
+    CHECK(t->n_events == 3010, "ro long chunk dup: n=%d", t->n_events);
+    free(long_chunk);
+
+    // 5. Prune sparse/negative/migrated IDs and verify they can be re-inserted
+    ass_prune_events(t, 600300);
+    ass_process_chunk(t, sparse_10k, (int) strlen(sparse_10k), 900000, 1000);
+    int n_after_reinsert = t->n_events;
+    ass_process_chunk(t, sparse_10k, (int) strlen(sparse_10k), 900000, 1000);
+    CHECK(t->n_events == n_after_reinsert, "ro re-inserted 10000 dup check");
+
+    // 6. Repeated sparse insert + prune rounds (exercises tombstone reclamation)
+    for (int round = 0; round < 6; round++) {
+        for (int i = 0; i < 120; i++) {
+            int ro = -(1000 + round * 200 + i);
+            int n = snprintf(chunk, sizeof(chunk), "%d,0,Default,,0,0,0,,T%d", ro, i);
+            ass_process_chunk(t, chunk, n, 1000000 + round * 10000LL + i, 50);
+        }
+        ass_prune_events(t, 1000000 + round * 10000LL + 5000);
+    }
+
+    // 7. Flush resets index; toggling check_readorder rebuilds index cleanly
+    ass_flush_events(t);
+    CHECK(t->n_events == 0, "ro flush: n=%d", t->n_events);
+    ass_process_chunk(t, sparse_10k, (int) strlen(sparse_10k), 100, 500);
+    CHECK(t->n_events == 1, "ro re-add after flush");
+    ass_set_check_readorder(t, 0);
+    ass_process_chunk(t, sparse_10k, (int) strlen(sparse_10k), 100, 500);
+    CHECK(t->n_events == 2, "ro dup allowed when check=0");
+    ass_set_check_readorder(t, 1);
+    ass_process_chunk(t, sparse_10k, (int) strlen(sparse_10k), 100, 500);
+    CHECK(t->n_events == 2, "ro dup blocked after re-enabling check=1");
+
+    ass_free_track(t);
+}
+
+static void test_prune_events_prefix_and_holes(void)
+{
+    // Build a 512-event chronological track (>= 256 to exercise block-accelerated path)
+    size_t cap = 1 << 17, len = 0;
+    char *buf = xmalloc(cap);
+    len += snprintf(buf + len, cap - len,
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 640\nPlayResY: 360\n"
+        "ScaledBorderAndShadow: yes\n[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+        "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+        "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+        "MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Aileron,24,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
+        "0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\n[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n");
+    for (int i = 0; i < 512; i++) {
+        char ts[32], te[32];
+        format_time(ts, sizeof(ts), i * 1000LL);
+        format_time(te, sizeof(te), i * 1000LL + 800);
+        len += snprintf(buf + len, cap - len,
+                        "Dialogue: 0,%s,%s,Default,,0,0,0,,Line %d\n", ts, te, i);
+    }
+
+    // 1. Step-by-step prefix pruning across partial blocks, full blocks, compaction, and empty
+    ASS_Track *live = parse(buf, len);
+    ASS_Track *ref = parse(buf, len);
+    const int steps[] = { 10, 64, 70, 190, 300, 450, 512 };
+    for (size_t s = 0; s < sizeof(steps) / sizeof(steps[0]); s++) {
+        long long deadline = (long long) steps[s] * 1000LL;
+        ass_prune_events(live, deadline);
+        CHECK(live->n_events == 512 - steps[s],
+              "prefix prune step %zu: got %d, expected %d",
+              s, live->n_events, 512 - steps[s]);
+        if (live->n_events > 0) {
+            CHECK(live->events[0].Start == (long long) steps[s] * 1000LL,
+                  "prefix prune step %zu: first Start %lld", s, live->events[0].Start);
+            long long probe = live->events[0].Start + 200;
+            CHECK(render_hash(renderer, live, probe) == render_hash(renderer, ref, probe),
+                  "prefix prune step %zu: render parity at %lld", s, probe);
+        }
+    }
+    ass_free_track(live);
+
+    // 2. Interleaved single-event prefix prune + ass_alloc_event + splice + free with head_offset > 0
+    live = parse(buf, len);
+    ass_prune_events(live, 100000); // head_offset = 100
+    CHECK(live->n_events == 412, "shifted track n=%d", live->n_events);
+    for (int k = 0; k < 200; k++) {
+        int eid = ass_alloc_event(live);
+        CHECK(eid >= 0, "alloc on shifted track");
+        live->events[eid].Start = (512 + k) * 1000LL;
+        live->events[eid].Duration = 800;
+        live->events[eid].Text = xstrdup("Added");
+        ass_prune_events(live, (101 + k) * 1000LL);
+    }
+    const char *ins = "Dialogue: 0,0:06:00.00,0:06:01.00,Default,,0,0,0,,Spliced\n";
+    CHECK(ass_track_splice_events(live, 5, 2, ins, strlen(ins)) == 1,
+          "splice on shifted track");
+    // Free while head_offset > 0 (ASan catches any invalid-free of interior pointer!)
+    ass_prune_events(live, 320000);
+    ass_free_track(live);
+
+    // 3. Out-of-order holes in large managed track (prefix + hole in block 1 + hole in block 4)
+    live = parse(buf, len);
+    for (int i = 0; i < 512; i++) {
+        live->events[i].Start = 500000;
+        live->events[i].Duration = 100000;
+    }
+    for (int i = 0; i < 20; i++) { live->events[i].Start = 0; live->events[i].Duration = 500; }
+    for (int i = 80; i < 86; i++) { live->events[i].Start = 0; live->events[i].Duration = 500; }
+    for (int i = 260; i < 270; i++) { live->events[i].Start = 0; live->events[i].Duration = 500; }
+    ass_track_events_modified(live, 0);
+    ass_prune_events(live, 1000);
+    CHECK(live->n_events == 512 - 20 - 6 - 10, "managed holes prune: n=%d", live->n_events);
+    // Verify render parity and second prune at 600001 clears all remaining
+    CHECK(render_hash(renderer, live, 550000) != hash_frame(NULL), "managed holes render");
+    ass_prune_events(live, 600001);
+    CHECK(live->n_events == 0, "managed holes second prune: n=%d", live->n_events);
+    ass_free_track(live);
+
+    // 4. Tail-only expired events (tests tail self-memmove guard)
+    live = parse(buf, len);
+    for (int i = 0; i < 500; i++) { live->events[i].Start = 500000; live->events[i].Duration = 100000; }
+    for (int i = 500; i < 512; i++) { live->events[i].Start = 0; live->events[i].Duration = 500; }
+    ass_track_events_modified(live, 0);
+    ass_prune_events(live, 1000);
+    CHECK(live->n_events == 500, "tail-only prune: n=%d", live->n_events);
+    ass_free_track(live);
+
+    // 5. Unmanaged external track->events pointer: prefix + out-of-order hole
+    live = parse(buf, len);
+    ASS_Event *ext = xmalloc((size_t) live->max_events * sizeof(ASS_Event));
+    memcpy(ext, live->events, (size_t) live->n_events * sizeof(ASS_Event));
+    free(live->events);
+    live->events = ext;
+    for (int i = 0; i < 512; i++) { live->events[i].Start = 500000; live->events[i].Duration = 100000; }
+    for (int i = 0; i < 10; i++) { live->events[i].Start = 0; live->events[i].Duration = 500; }
+    for (int i = 25; i < 31; i++) { live->events[i].Start = 0; live->events[i].Duration = 500; }
+    ass_track_events_modified(live, 0);
+    ass_prune_events(live, 1000);
+    CHECK(live->n_events == 512 - 10 - 6, "external pointer holes prune: n=%d", live->n_events);
+    ass_free_track(live);
+
+    // 6. Auto-prune via ass_configure_prune + ass_render_frame
+    live = parse(buf, len);
+    ass_configure_prune(live, 500);
+    for (int i = 0; i < 400; i += 25) {
+        long long t = i * 1000LL + 400;
+        CHECK(render_hash(renderer, live, t) == render_hash(renderer, ref, t),
+              "auto-prune render parity at %lld", t);
+    }
+    CHECK(live->n_events < 200, "auto-prune reduced events: n=%d", live->n_events);
+    ass_free_track(live);
+    ass_free_track(ref);
+    free(buf);
+}
+
+static char *uu_encode_font(const unsigned char *data, size_t len, size_t *out_len)
+{
+    size_t max_out = ((len + 2) / 3) * 4 + (len / 40) + 16;
+    char *out = xmalloc(max_out);
+    size_t pos = 0, col = 0;
+    for (size_t i = 0; i < len; i += 3) {
+        size_t rem = len - i;
+        uint32_t b0 = data[i];
+        uint32_t b1 = rem > 1 ? data[i + 1] : 0;
+        uint32_t b2 = rem > 2 ? data[i + 2] : 0;
+        uint32_t v = (b0 << 16) | (b1 << 8) | b2;
+        size_t nchars = rem >= 3 ? 4 : rem + 1;
+        for (size_t c = 0; c < nchars; c++) {
+            out[pos++] = (char) (((v >> (18 - 6 * c)) & 63) + 33);
+            if (++col == 80) {
+                out[pos++] = '\n';
+                col = 0;
+            }
+        }
+    }
+    if (col)
+        out[pos++] = '\n';
+    out[pos] = '\0';
+    *out_len = pos;
+    return out;
+}
+
+static void test_embedded_fonts_uu_decode(void)
+{
+    size_t fsize = 0;
+    char *fdata = read_file(srcdir, "compare/test/font2.otf", &fsize);
+    CHECK(fdata && fsize > 0, "read font2.otf for UU test");
+    if (!fdata)
+        return;
+
+    size_t uulen = 0;
+    char *uu = uu_encode_font((const unsigned char *) fdata, fsize, &uulen);
+    const char *head =
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 640\nPlayResY: 360\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+        "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+        "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+        "MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Aileron,36,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
+        "0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\n"
+        "[Fonts]\nfontname: font2.otf\n";
+    const char *tail =
+        "fontname: badsize.ttf\nA\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,Embedded Font Test\n";
+
+    size_t slen = strlen(head) + uulen + strlen(tail);
+    char *script = xmalloc(slen + 1);
+    memcpy(script, head, strlen(head));
+    memcpy(script + strlen(head), uu, uulen);
+    memcpy(script + strlen(head) + uulen, tail, strlen(tail) + 1);
+
+    // Reference library using ass_add_font directly
+    ASS_Library *lib_ref = ass_library_init();
+    ass_set_message_cb(lib_ref, msg_callback, NULL);
+    ass_add_font(lib_ref, "font2.otf", fdata, (int) fsize);
+    ASS_Renderer *r_ref = new_renderer(lib_ref);
+    ASS_Track *t_ref = ass_read_memory(lib_ref, script, slen, NULL);
+    uint64_t h_ref = render_hash(r_ref, t_ref, 1000);
+    CHECK(h_ref != hash_frame(NULL), "embedded font ref produced image");
+
+    // Library with extract_fonts = 1 (zero-copy in-place UU decode + ass_add_font_ref)
+    ASS_Library *lib_ex = ass_library_init();
+    ass_set_message_cb(lib_ex, msg_callback, NULL);
+    ass_set_extract_fonts(lib_ex, 1);
+    ASS_Track *t_ex = ass_read_memory(lib_ex, script, slen, NULL);
+    ASS_Renderer *r_ex = new_renderer(lib_ex);
+    CHECK(t_ex && t_ex->n_events == 1, "extract=1 parsed events after [Fonts]");
+    uint64_t h_ex = render_hash(r_ex, t_ex, 1000);
+    CHECK(h_ex == h_ref, "extract=1 pixel parity with ass_add_font");
+
+    // Library with extract_fonts = 0 (skip UU buffering/decoding, still parses [Events])
+    ASS_Library *lib_no = ass_library_init();
+    ass_set_message_cb(lib_no, msg_callback, NULL);
+    ass_set_extract_fonts(lib_no, 0);
+    ASS_Track *t_no = ass_read_memory(lib_no, script, slen, NULL);
+    CHECK(t_no && t_no->n_events == 1, "extract=0 parsed events after [Fonts]");
+
+    ass_free_track(t_no);
+    ass_library_done(lib_no);
+    ass_free_track(t_ex);
+    ass_renderer_done(r_ex);
+    ass_library_done(lib_ex);
+    ass_free_track(t_ref);
+    ass_renderer_done(r_ref);
+    ass_library_done(lib_ref);
+    free(script);
+    free(uu);
+    free(fdata);
+}
+
+static void test_parser_formats_timecode_utf8(void)
+{
+    // 1. Custom Format order, duplicate columns, changing Format twice (ABA check),
+    //    timecode edge cases, parse_int_header hex/negative/overflow/leading-space,
+    //    and style MRU with 'D'-prefixed names.
+    const char *custom =
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 640\nPlayResY: 360\n"
+        "LayoutResX: 0x10\n"
+        "[V4+ Styles]\n"
+        "Format: Fontsize, Name, Fontname, PrimaryColour, Alignment\n"
+        "Style: 28,Dialog,Aileron,&H00112233,5\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, Alignment\n"
+        "Style: Default,Aileron,24,&H00FFFFFF,2\n"
+        "Style: Top,Aileron,20,&H0000FFFF,8\n"
+        "Style: Sign1,Aileron,20,&H0000FF00,2\n"
+        "Style: Sign2,Aileron,20,&H00FF0000,2\n"
+        "[Events]\n"
+        "Format: Effect, MarginV, MarginR, MarginL, Actor, Style, End, Start, Layer, Text\n"
+        "Dialogue: fx1,&H10,0x10, 0x10,Alice,Dialog, 0:00:05.50, +0:00:01.25, -2,First line\n"
+        "Dialogue: fx2,4294967297,2147483648,15,Bob,default,0:00:04.00,0:00:02.00,0,Second\n"
+        "Dialogue: fx3,0,0,0,Car,Dialog,bad,0:00:00.00,1,BadEnd\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 3,0:00:10.00,0:00:12.00,Dialog,Dan,1,2,3,fx4,Standard after custom  \t \n";
+
+    ASS_Track *t = ass_read_memory(library, (char *) custom, strlen(custom), "UTF-8");
+    CHECK(t && t->n_events == 4, "custom format parse: n=%d", t ? t->n_events : -1);
+    if (t && t->n_events == 4) {
+        // LayoutResX: " 0x10" has leading space -> base 10 -> 0 (matches upstream parse_int_header)
+        CHECK(t->LayoutResX == 0, "parse_int_header leading-space 0x10: %d", t->LayoutResX);
+        CHECK(t->events[0].Layer == -2 && t->events[0].Start == 1250 &&
+              t->events[0].Duration == 4250 && t->events[0].MarginV == 16 &&
+              t->events[0].MarginR == 16 && t->events[0].MarginL == 16 &&
+              !strcmp(t->events[0].Name, "Alice") && !strcmp(t->events[0].Effect, "fx1") &&
+              !strcmp(t->styles[t->events[0].Style].Name, "Dialog"),
+              "custom event 0 fields");
+        CHECK(t->events[1].MarginV == 1 && t->events[1].MarginR == INT32_MIN &&
+              !strcmp(t->styles[t->events[1].Style].Name, "Default"),
+              "custom event 1 overflow & default case");
+        CHECK(t->events[2].Start == 0 && t->events[2].Duration == 0,
+              "custom event 2 bad timestamp");
+        CHECK(t->events[3].Layer == 3 && t->events[3].Start == 10000 &&
+              t->events[3].Duration == 2000 && t->events[3].MarginL == 1 &&
+              t->events[3].MarginR == 2 && t->events[3].MarginV == 3 &&
+              !strcmp(t->events[3].Text, "Standard after custom"),
+              "event 3 after second Format:");
+    }
+    ass_free_track(t);
+
+    // 2. Valid UTF-8 (2-, 3-, 4-byte) with codepage="UTF-8" matches codepage=NULL
+    const char *u8 =
+        "[Script Info]\nScriptType: v4.00+\n[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,Caf\xc3\xa9 \xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e \xf0\x9f\x98\x80\n";
+    ASS_Track *tu1 = ass_read_memory(library, (char *) u8, strlen(u8), "UTF-8");
+    ASS_Track *tu2 = ass_read_memory(library, (char *) u8, strlen(u8), NULL);
+    CHECK(tu1 && tu2 && events_equal(tu1, tu2, "valid UTF-8 parity"), "valid UTF-8");
+    ass_free_track(tu1);
+    ass_free_track(tu2);
+
+    // 3. Invalid UTF-8 sequences with codepage="UTF-8" must fail (match iconv rejection)
+    const char *bad_u8[] = {
+        "[Script Info]\nScriptType: v4.00+\n; \xff\n",
+        "[Script Info]\nScriptType: v4.00+\n; \xc0\x80\n",
+        "[Script Info]\nScriptType: v4.00+\n; \xed\xa0\x80\n",
+        "[Script Info]\nScriptType: v4.00+\n; \xe2\x82\n",
+        "[Script Info]\nScriptType: v4.00+\n; \x80\n",
+    };
+    for (size_t i = 0; i < sizeof(bad_u8) / sizeof(bad_u8[0]); i++) {
+        ASS_Track *tb = ass_read_memory(library, (char *) bad_u8[i], strlen(bad_u8[i]), "UTF-8");
+        CHECK(tb == NULL, "invalid UTF-8 case %zu unexpectedly succeeded", i);
+        ass_free_track(tb);
+    }
+
+    // 4. Long line (> 1024 stack buffer) via ass_read_memory and ass_process_data
+    size_t lcap = 4096;
+    char *lbuf = xmalloc(lcap);
+    int lp = snprintf(lbuf, lcap,
+        "[Script Info]\nScriptType: v4.00+\n[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,");
+    memset(lbuf + lp, 'Z', 2500);
+    lbuf[lp + 2500] = '\n';
+    lbuf[lp + 2501] = '\0';
+    ASS_Track *tl = ass_read_memory(library, lbuf, (size_t) lp + 2501, NULL);
+    CHECK(tl && tl->n_events == 1 && strlen(tl->events[0].Text) == 2500,
+          "long line ass_read_memory");
+    ass_free_track(tl);
+
+    ASS_Track *td = ass_new_track(library);
+    ass_process_data(td, lbuf, lp + 2501);
+    CHECK(td->n_events == 1 && strlen(td->events[0].Text) == 2500,
+          "long line ass_process_data");
+    ass_free_track(td);
+    free(lbuf);
+}
+
+static void test_composite_cache_grow_parity(void)
+{
+    // Build > 300 distinct long events (64+ glyphs each => BitmapRef array > 1500 bytes,
+    // triggering bulk ass_hash_buf, bulk memcmp, and composite_cache grow_map past 256 buckets!)
+    size_t cap = 1 << 17, pos = 0;
+    char *buf = xmalloc(cap);
+    pos += snprintf(buf + pos, cap - pos,
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 640\nPlayResY: 360\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+        "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+        "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+        "MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Aileron,16,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
+        "0,0,0,0,100,100,0,0,1,1,1,7,5,5,5,1\n[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n");
+    for (int i = 0; i < 320; i++) {
+        char ts[32], te[32];
+        format_time(ts, sizeof(ts), i * 100LL);
+        format_time(te, sizeof(te), i * 100LL + 90);
+        pos += snprintf(buf + pos, cap - pos,
+            "Dialogue: 0,%s,%s,Default,,0,0,0,,{\\an7\\pos(5,5)}"
+            "CompositeCacheGrowTestLine_%03d_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\n",
+            ts, te, i);
+    }
+
+    ASS_Track *ta = parse(buf, pos);
+    ASS_Track *tb = parse(buf, pos);
+    ASS_Renderer *ra = new_renderer(library);
+    ASS_Renderer *rb = new_renderer(library);
+    ass_set_cache_limits(ra, 1000, 64);
+    ass_set_cache_limits(rb, 100, 1);
+
+    // Pass 1: populate & trigger grow_map (> 256 buckets)
+    for (int i = 0; i < 320; i++) {
+        long long t = i * 100LL + 40;
+        CHECK(render_hash(ra, ta, t) == render_hash(rb, tb, t),
+              "composite cache grow pass 1 at %d", i);
+    }
+    // Pass 2: repeated lookups hitting stored-hash + bulk memcmp path
+    for (int i = 0; i < 320; i += 5) {
+        long long t = i * 100LL + 40;
+        CHECK(render_hash(ra, ta, t) == render_hash(rb, tb, t),
+              "composite cache hit pass 2 at %d", i);
+    }
+
+    ass_renderer_done(ra);
+    ass_renderer_done(rb);
+    ass_free_track(ta);
+    ass_free_track(tb);
+    free(buf);
+}
+
 static int verify_atlas_exact(const ASS_Atlas *atlas, const ASS_Image *images,
                               int max_size, int pad, const char *what)
 {
@@ -1875,6 +2852,12 @@ int main(int argc, char *argv[])
     test_frame_dispatch();
     test_add_font_ref();
     test_core_perf_invariants();
+    test_fontselect_and_faces();
+    test_readorder_hybrid_set();
+    test_prune_events_prefix_and_holes();
+    test_embedded_fonts_uu_decode();
+    test_parser_formats_timecode_utf8();
+    test_composite_cache_grow_parity();
     test_atlas_incremental_and_dedup();
     test_unsorted_and_watermark_event_blocks();
     test_mt_evcache_and_parallel_raster_iclip();
