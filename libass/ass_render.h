@@ -51,10 +51,22 @@
 #define PARSED_FADE (1<<0)
 #define PARSED_A    (1<<1)
 
-#define EVENT_CACHE_NONE     0
-#define EVENT_CACHE_STATIC   1
-#define EVENT_CACHE_FAD_ONLY 2
-#define EVENT_RENDER_CACHE_SIZE 2048
+#define EVENT_CACHE_NONE      0
+#define EVENT_CACHE_STATIC    1
+#define EVENT_CACHE_FAD_ONLY  2
+#define EVENT_CACHE_KARAOKE   3
+#define EVENT_CACHE_COLOR_T   4
+#define EVENT_CACHE_TRANSLATE 5
+#define EVENT_RENDER_CACHE_SIZE 8192
+
+#define MAX_COLOR_ANIM_OPS 32
+typedef struct {
+    int32_t t1, t2;
+    double accel;
+    uint32_t val;
+    uint8_t op;      // 0=color, 1=alpha_n, 2=alpha_all, 3=static_color, 4=static_alpha_n, 5=static_alpha_all
+    uint8_t channel; // 0..3
+} ColorAnimOp;
 
 typedef struct {
     ASS_Image result;
@@ -125,6 +137,25 @@ typedef struct {
 
     int x, y;
     CompositeHashValue *image;
+
+    // Karaoke replay metadata
+    long long k_tm_start, k_tm_end;
+    int32_t k_x_start, k_x_end;
+    int32_t k_origin_pos_x;
+    bool k_rtl_fill;
+    bool k_has_timing;
+
+    // Color \t replay metadata
+    int color_ops_start;
+    int color_ops_count;
+    bool anim_merged_mismatch;
+    bool has_nonzero_shadow;
+    bool color_only_split;
+
+    // Translate subpixel anchor metadata
+    double c0_x, c0_y;
+    int32_t qr0_x, qr0_y;
+    bool has_anchor;
 } CombinedBitmapInfo;
 
 typedef struct {
@@ -161,6 +192,15 @@ typedef struct glyph_info {
     // part of the glyph to the left of it is displayed in a different color.
     int32_t effect_skip_timing;     // delay after the end of last karaoke word
     bool reset_effect;
+    long long k_tm_start, k_tm_end;
+    int32_t k_x_start, k_x_end;
+    int32_t k_origin_pos_x;
+    bool k_rtl_fill;
+    bool k_swapped;
+    bool k_has_timing;
+    int color_ops_start;
+    int color_ops_count;
+    bool color_only_split;
     int asc, desc;              // font max ascender and descender
     int be;                     // blur edges
     double blur;                // gaussian blur
@@ -311,8 +351,28 @@ struct render_context {
     double blur_scale_y;
 
     uint8_t event_cache_kind;
+    bool event_has_fade;
+    bool has_move_tag;
+    double move_x1, move_y1, move_x2, move_y2;
+    int32_t move_t1, move_t2;
+    double scroll_delay_x, scroll_delay_y;
+    double cached_dev_x, cached_dev_y;
+    double cached_base_x, cached_base_y;
+    double cached_bbox_w, cached_bbox_y_min, cached_bbox_y_max;
+    double cached_top_offset, cached_left_offset;
     int32_t fade_a1, fade_a2, fade_a3;
     int32_t fade_t1, fade_t2, fade_t3, fade_t4;
+    int32_t cur_t_t1, cur_t_t2;
+    double cur_t_accel;
+    uint32_t color_init_c[4];
+    ColorAnimOp color_ops[MAX_COLOR_ANIM_OPS];
+    int n_color_ops;
+    bool color_ops_dirty;
+    int last_color_ops_start;
+    // Storage for all glyphs' op sequences in the current event
+    ColorAnimOp *event_color_ops;
+    int event_color_ops_len;
+    int event_color_ops_cap;
 };
 
 typedef struct render_context RenderContext;

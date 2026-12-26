@@ -726,6 +726,8 @@ static int add_face(ASS_FontSelector *fontsel, ASS_Font *font, uint32_t ch)
                                            font->hb_fonts[font->n_faces],
                                            arabic_charset);
         }
+        font->faces_cmap_cache[font->n_faces] =
+            calloc(ASS_FONT_CMAP_CACHE_SIZE, sizeof(AssCmapEntry));
         report_face_opened(font, uid, face);
         return font->n_faces++;
     }
@@ -755,6 +757,8 @@ static int add_face(ASS_FontSelector *fontsel, ASS_Font *font, uint32_t ch)
         FT_Done_Face(face);
         goto fail;
     }
+    font->faces_cmap_cache[font->n_faces] =
+        calloc(ASS_FONT_CMAP_CACHE_SIZE, sizeof(AssCmapEntry));
 
     ass_fontselect_set_shared_face(fontsel, uid, face,
                                    font->hb_fonts[font->n_faces],
@@ -788,6 +792,7 @@ size_t ass_font_construct(void *key, void *value, void *priv)
     font->library = render_priv->library;
     font->ftlibrary = render_priv->ftlibrary;
     font->n_faces = 0;
+    memset(font->faces_cmap_cache, 0, sizeof(font->faces_cmap_cache));
     memset(font->faces_symbol_cache, 0, sizeof(font->faces_symbol_cache));
     font->mb_iconv = NULL;
     font->missing_cache_epoch = ass_fontselect_epoch(render_priv->fontselect);
@@ -937,6 +942,23 @@ static inline uint32_t missing_hash(uint32_t symbol)
  * Finds a face that has the requested codepoint and returns both face
  * and glyph index.
  */
+uint32_t ass_font_get_face_gid(ASS_Font *font, int face_index, uint32_t symbol)
+{
+    AssCmapEntry *cache = font->faces_cmap_cache[face_index];
+    unsigned slot = (symbol * 2654435761u) >> 24;
+    if (cache && symbol != 0 && cache[slot].sym == symbol)
+        return cache[slot].gid;
+
+    FT_Face face = font->faces[face_index];
+    uint32_t mapped = ass_font_index_magic_cached(font, face_index, symbol);
+    uint32_t gid = mapped ? FT_Get_Char_Index(face, mapped) : 0;
+    if (cache && symbol != 0) {
+        cache[slot].sym = symbol;
+        cache[slot].gid = gid;
+    }
+    return gid;
+}
+
 int ass_font_get_index(ASS_FontSelector *fontsel, ASS_Font *font,
                        uint32_t symbol, int *face_index, int *glyph_index)
 {
@@ -956,10 +978,7 @@ int ass_font_get_index(ASS_FontSelector *fontsel, ASS_Font *font,
     }
 
     for (i = 0; i < font->n_faces && index == 0; ++i) {
-        face = font->faces[i];
-        index = ass_font_index_magic_cached(font, i, symbol);
-        if (index)
-            index = FT_Get_Char_Index(face, index);
+        index = ass_font_get_face_gid(font, i, symbol);
         if (index)
             *face_index = i;
     }
@@ -1007,6 +1026,9 @@ int ass_font_get_index(ASS_FontSelector *fontsel, ASS_Font *font,
                 FT_CharMap saved_cmap = face->charmap;
                 ass_msg(font->library, MSGL_WARN,
                     "Glyph 0x%X not found, broken font? Trying all charmaps", symbol);
+                if (font->faces_cmap_cache[face_idx])
+                    memset(font->faces_cmap_cache[face_idx], 0,
+                           ASS_FONT_CMAP_CACHE_SIZE * sizeof(AssCmapEntry));
                 for (i = 0; i < face->num_charmaps; i++) {
                     FT_Set_Charmap(face, face->charmaps[i]);
                     index = ass_font_index_magic_cached(font, face_idx, symbol);
@@ -1130,6 +1152,8 @@ void ass_font_clear(ASS_Font *font)
     for (i = 0; i < font->n_faces; ++i) {
         if (font->hb_fonts[i])
             hb_font_destroy(font->hb_fonts[i]);
+        free(font->faces_cmap_cache[i]);
+        font->faces_cmap_cache[i] = NULL;
         if (font->faces[i])
             FT_Done_Face(font->faces[i]);
     }
