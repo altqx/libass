@@ -26,6 +26,7 @@
 #include "ass.h"
 #include "ass_outline.h"
 #include "ass_bitmap_engine.h"
+#include "ass_utils.h"
 
 typedef struct {
     int32_t left, top;

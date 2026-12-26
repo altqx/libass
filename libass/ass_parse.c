@@ -297,7 +297,8 @@ void ass_update_font(RenderContext *state)
         val = 700;               // bold
     else if (val <= 0)
         val = 400;               // normal
-    desc.bold = val;
+    // Allow weights beyond the 16-bit OS/2 range for faux bold, but avoid overflow.
+    desc.bold = FFMIN(val, 100000);
 
     val = state->italic;
     if (val == 1)
@@ -307,17 +308,6 @@ void ass_update_font(RenderContext *state)
     desc.italic = val;
 
     state->font = ass_font_new(state->renderer, &desc);
-}
-
-/**
- * \brief Convert double to int32_t without UB
- * on out-of-range values; match x86 behavior
- */
-static inline int32_t dtoi32(double val)
-{
-    if (ass_isnan(val) || val <= INT32_MIN || val >= INT32_MAX + 1LL)
-        return INT32_MIN;
-    return val;
 }
 
 static double calc_anim(double new, double old, double pwr)
@@ -1680,7 +1670,7 @@ void ass_process_karaoke_effects(RenderContext *state)
                 --last_visible;
 
             int x_start = first_visible->pos.x;
-            int x_end = last_visible->pos.x + last_visible->advance.x;
+            int x_end = last_visible->pos.x + (uint32_t) last_visible->advance.x;
             double dt = (double) (tm_current - tm_start) / (tm_end - tm_start);
             double frz = fmod(start->frz, 360);
             if (frz > 90 && frz < 270) {
@@ -1692,12 +1682,12 @@ void ass_process_karaoke_effects(RenderContext *state)
                     info->c[1] = tmp;
                 }
             }
-            x = x_start + ass_lrint((x_end - x_start) * dt);
+            x = x_start + (uint32_t) ass_lrint(((double) x_end - x_start) * dt);
         }
 
         for (GlyphInfo *info = start; info < end; info++) {
             info->effect_type = effect_type;
-            info->effect_timing = x - info->pos.x;
+            info->effect_timing = x - (uint32_t) info->pos.x;
         }
     }
 }
