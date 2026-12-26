@@ -36,6 +36,7 @@
 #include FT_TRUETYPE_IDS_H
 #include FT_TRUETYPE_TABLES_H
 
+#include <hb.h>
 #include "ass_utils.h"
 #include "ass.h"
 #include "ass_library.h"
@@ -80,7 +81,24 @@ struct font_info {
 
     // unused if the provider has a check_postscript function
     bool is_postscript;
+
+    // cached shared FT_Face + hb_font_t for O(1) multi-style face reuse
+    FT_Face shared_face;
+    hb_font_t *shared_hb_font;
+    uint8_t shared_arabic;
+    bool shared_metrics_set;
 };
+
+#define NAME_IDX_INLINE 4
+
+typedef struct name_idx_slot {
+    char *key;                      // lowercase string (owned)
+    uint32_t hash;
+    int count;
+    int cap;
+    int inline_idx[NAME_IDX_INLINE];
+    int *heap_idx;                  // non-NULL only when count > NAME_IDX_INLINE
+} NameIdxSlot;
 
 struct font_selector {
     ASS_Library *library;
@@ -89,16 +107,36 @@ struct font_selector {
     // uid counter
     int uid;
     uint32_t epoch;
+    uint32_t fontdata_generation;
+    ASS_DefaultFontProvider dfp;
+    ASS_DefaultFontProvider active_dfp;
+    char *config;
+    char *fonts_dir_snapshot;
 
     // fallbacks
     char *family_default;
     char *path_default;
     int index_default;
 
+    // cached shared face for path_default (uid == 0)
+    FT_Face default_path_face;
+    hb_font_t *default_path_hb_font;
+    uint8_t default_path_arabic;
+
     // font database
     int n_font;
     int alloc_font;
     ASS_FontInfo *font_infos;
+
+    // O(1) case-insensitive name -> insertion-ordered list of font_infos indices
+    NameIdxSlot *name_index;
+    uint32_t name_index_cap;
+    uint32_t name_index_count;
+    bool name_index_valid;
+
+    // O(1) uid -> font_infos index (uid starts at 1, monotonically increasing)
+    int *uid_to_idx;
+    int uid_to_idx_cap;
 
     ASS_FontProvider *default_provider;
     ASS_FontProvider *embedded_provider;
@@ -240,6 +278,198 @@ static void ass_font_provider_free_fontinfo(ASS_FontInfo *info)
 
     if (info->extended_family)
         free(info->extended_family);
+
+    if (info->shared_hb_font) {
+        hb_font_destroy(info->shared_hb_font);
+        info->shared_hb_font = NULL;
+    }
+    if (info->shared_face) {
+        FT_Done_Face(info->shared_face);
+        info->shared_face = NULL;
+    }
+}
+
+static inline unsigned char ascii_lower(unsigned char c)
+{
+    return (c >= 'A' && c <= 'Z') ? (unsigned char) (c + ('a' - 'A')) : c;
+}
+
+static uint32_t hash_str_ci(const char *s)
+{
+    uint32_t h = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *) s; *p; p++) {
+        h ^= ascii_lower(*p);
+        h *= 16777619u;
+    }
+    return h ? h : 1u;
+}
+
+static void name_index_clear(ASS_FontSelector *sel)
+{
+    if (sel->name_index) {
+        for (uint32_t i = 0; i < sel->name_index_cap; i++) {
+            free(sel->name_index[i].key);
+            free(sel->name_index[i].heap_idx);
+        }
+        free(sel->name_index);
+        sel->name_index = NULL;
+    }
+    sel->name_index_cap = 0;
+    sel->name_index_count = 0;
+}
+
+static bool name_index_grow(ASS_FontSelector *sel, uint32_t new_cap)
+{
+    NameIdxSlot *tbl = calloc(new_cap, sizeof(NameIdxSlot));
+    if (!tbl)
+        return false;
+    uint32_t mask = new_cap - 1;
+    for (uint32_t i = 0; i < sel->name_index_cap; i++) {
+        if (!sel->name_index[i].key)
+            continue;
+        uint32_t pos = sel->name_index[i].hash & mask;
+        while (tbl[pos].key)
+            pos = (pos + 1) & mask;
+        tbl[pos] = sel->name_index[i];
+    }
+    free(sel->name_index);
+    sel->name_index = tbl;
+    sel->name_index_cap = new_cap;
+    return true;
+}
+
+static void name_index_insert(ASS_FontSelector *sel, const char *name, int font_idx)
+{
+    if (!sel->name_index_valid || !name)
+        return;
+    if (sel->name_index_cap == 0 ||
+        (sel->name_index_count + 1) * 10 >= sel->name_index_cap * 7) {
+        uint32_t next_cap = sel->name_index_cap ? sel->name_index_cap * 2 : 128;
+        if (!name_index_grow(sel, next_cap)) {
+            sel->name_index_valid = false;
+            return;
+        }
+    }
+    uint32_t h = hash_str_ci(name);
+    uint32_t mask = sel->name_index_cap - 1;
+    uint32_t pos = h & mask;
+    while (sel->name_index[pos].key) {
+        NameIdxSlot *slot = &sel->name_index[pos];
+        if (slot->hash == h && ass_strcasecmp(slot->key, name) == 0) {
+            int *arr = slot->heap_idx ? slot->heap_idx : slot->inline_idx;
+            if (slot->count > 0 && arr[slot->count - 1] == font_idx)
+                return;
+            if (!slot->heap_idx && slot->count < NAME_IDX_INLINE) {
+                slot->inline_idx[slot->count++] = font_idx;
+                return;
+            }
+            if (!slot->heap_idx) {
+                int new_cap = NAME_IDX_INLINE * 2;
+                int *heap = malloc((size_t) new_cap * sizeof(int));
+                if (!heap) {
+                    sel->name_index_valid = false;
+                    return;
+                }
+                memcpy(heap, slot->inline_idx, (size_t) slot->count * sizeof(int));
+                slot->heap_idx = heap;
+                slot->cap = new_cap;
+            } else if (slot->count >= slot->cap) {
+                int new_cap = slot->cap * 2;
+                int *heap = realloc(slot->heap_idx, (size_t) new_cap * sizeof(int));
+                if (!heap) {
+                    sel->name_index_valid = false;
+                    return;
+                }
+                slot->heap_idx = heap;
+                slot->cap = new_cap;
+            }
+            slot->heap_idx[slot->count++] = font_idx;
+            return;
+        }
+        pos = (pos + 1) & mask;
+    }
+
+    size_t len = strlen(name);
+    char *k = malloc(len + 1);
+    if (!k) {
+        sel->name_index_valid = false;
+        return;
+    }
+    for (size_t i = 0; i <= len; i++)
+        k[i] = (char) ascii_lower((unsigned char) name[i]);
+
+    NameIdxSlot *slot = &sel->name_index[pos];
+    slot->key = k;
+    slot->hash = h;
+    slot->count = 1;
+    slot->cap = NAME_IDX_INLINE;
+    slot->inline_idx[0] = font_idx;
+    slot->heap_idx = NULL;
+    sel->name_index_count++;
+}
+
+static void name_index_add_font(ASS_FontSelector *sel, int font_idx)
+{
+    ASS_FontInfo *info = &sel->font_infos[font_idx];
+    for (int i = 0; i < info->n_family; i++)
+        name_index_insert(sel, info->families[i], font_idx);
+    if (info->extended_family)
+        name_index_insert(sel, info->extended_family, font_idx);
+    for (int i = 0; i < info->n_fullname; i++)
+        name_index_insert(sel, info->fullnames[i], font_idx);
+    if (info->postscript_name)
+        name_index_insert(sel, info->postscript_name, font_idx);
+}
+
+static const NameIdxSlot *name_index_lookup(const ASS_FontSelector *sel,
+                                            const char *name)
+{
+    if (!sel->name_index || !sel->name_index_cap || !name)
+        return NULL;
+    uint32_t h = hash_str_ci(name);
+    uint32_t mask = sel->name_index_cap - 1;
+    uint32_t pos = h & mask;
+    while (sel->name_index[pos].key) {
+        if (sel->name_index[pos].hash == h &&
+            ass_strcasecmp(sel->name_index[pos].key, name) == 0)
+            return &sel->name_index[pos];
+        pos = (pos + 1) & mask;
+    }
+    return NULL;
+}
+
+static void uid_map_set(ASS_FontSelector *sel, int uid, int idx)
+{
+    if (uid <= 0)
+        return;
+    if (uid >= sel->uid_to_idx_cap) {
+        int new_cap = sel->uid_to_idx_cap ? sel->uid_to_idx_cap * 2 : 64;
+        while (new_cap <= uid) {
+            if (new_cap > INT_MAX / 2)
+                return;
+            new_cap *= 2;
+        }
+        int *arr = realloc(sel->uid_to_idx, (size_t) new_cap * sizeof(int));
+        if (!arr)
+            return;
+        for (int i = sel->uid_to_idx_cap; i < new_cap; i++)
+            arr[i] = -1;
+        sel->uid_to_idx = arr;
+        sel->uid_to_idx_cap = new_cap;
+    }
+    sel->uid_to_idx[uid] = idx;
+}
+
+static void name_index_rebuild(ASS_FontSelector *sel)
+{
+    name_index_clear(sel);
+    sel->name_index_valid = true;
+    for (int i = 0; i < sel->uid_to_idx_cap; i++)
+        sel->uid_to_idx[i] = -1;
+    for (int i = 0; i < sel->n_font; i++) {
+        name_index_add_font(sel, i);
+        uid_map_set(sel, sel->font_infos[i].uid, i);
+    }
 }
 
 /**
@@ -516,7 +746,17 @@ ass_font_provider_add_font(ASS_FontProvider *provider,
     info->priv  = data;
     info->provider = provider;
 
-    selector->n_font++;
+    if (provider == selector->embedded_provider && data) {
+        FontDataFT *ft = (FontDataFT *) data;
+        if (ft->face && !FT_Reference_Face(ft->face)) {
+            info->shared_face = ft->face;
+            info->shared_metrics_set = false;
+        }
+    }
+
+    int font_idx = selector->n_font++;
+    name_index_add_font(selector, font_idx);
+    uid_map_set(selector, info->uid, font_idx);
     selector->epoch++;
 
     free_font_info(&implicit_meta);
@@ -559,6 +799,7 @@ static void ass_fontselect_cleanup(ASS_FontSelector *selector)
     }
 
     selector->n_font = w;
+    name_index_rebuild(selector);
     selector->epoch++;
 }
 
@@ -592,6 +833,11 @@ void ass_font_provider_free(ASS_FontProvider *provider)
         provider->funcs.destroy_provider(provider->priv);
 
     free(provider);
+}
+
+void *ass_font_provider_get_priv(ASS_FontProvider *provider)
+{
+    return provider ? provider->priv : NULL;
 }
 
 static bool check_postscript(ASS_FontInfo *fi)
@@ -718,6 +964,50 @@ static bool check_glyph(ASS_FontInfo *fi, uint32_t code)
     return provider->funcs.check_glyph(fi->priv, code);
 }
 
+static bool
+eval_font_candidate(ASS_FontInfo *font, const char *fullname,
+                    bool match_extended_family, ASS_FontInfo *req,
+                    uint32_t code, bool *name_match,
+                    unsigned *score_min, ASS_FontInfo **selected)
+{
+    unsigned score = UINT_MAX;
+
+    if (matches_family_name(font, fullname, match_extended_family)) {
+        // If there's a family match, compare font attributes
+        // to determine best match in that particular family
+        score = font_attributes_similarity(font, req);
+        *name_match = true;
+    } else if (matches_full_or_postscript_name(font, fullname)) {
+        // If we don't have any match, compare fullnames against request
+        // if there is a match now, assign lowest score possible. This means
+        // the font should be chosen instantly, without further search.
+        score = 0;
+        *name_match = true;
+    }
+
+    // Consider updating idx if score is better than current minimum
+    if (score < *score_min) {
+        // Check if the font has the requested glyph.
+        // We are doing this here, for every font face, because
+        // coverage might differ between the variants of a font
+        // family. In practice, it is common that the regular
+        // style has the best coverage while bold/italic/etc
+        // variants cover less (e.g. FreeSans family).
+        // We want to be able to match even if the closest variant
+        // does not have the requested glyph, but another member
+        // of the family has the glyph.
+        if (!check_glyph(font, code))
+            return false;
+
+        *score_min = score;
+        *selected = font;
+    }
+
+    // Lowest possible score instantly matches; this is typical
+    // for fullname matches, but can also occur with family matches.
+    return score == 0;
+}
+
 static char *
 find_font(ASS_FontSelector *priv,
           ASS_FontProviderMetaData meta, bool match_extended_family,
@@ -736,50 +1026,29 @@ find_font(ASS_FontSelector *priv,
     req.style_flags = (italic ? FT_STYLE_FLAG_ITALIC : 0);
     req.weight      = bold;
 
-    // Match font family name against font list
+    // Match font family name against O(1) case-insensitive hash index
     unsigned score_min = UINT_MAX;
     for (int i = 0; i < meta.n_fullname; i++) {
         const char *fullname = meta.fullnames[i];
 
-        for (int x = 0; x < priv->n_font; x++) {
-            ASS_FontInfo *font = &priv->font_infos[x];
-            unsigned score = UINT_MAX;
-
-            if (matches_family_name(font, fullname, match_extended_family)) {
-                // If there's a family match, compare font attributes
-                // to determine best match in that particular family
-                score = font_attributes_similarity(font, &req);
-                *name_match = true;
-            } else if (matches_full_or_postscript_name(font, fullname)) {
-                // If we don't have any match, compare fullnames against request
-                // if there is a match now, assign lowest score possible. This means
-                // the font should be chosen instantly, without further search.
-                score = 0;
-                *name_match = true;
+        if (priv->name_index_valid) {
+            const NameIdxSlot *slot = name_index_lookup(priv, fullname);
+            if (slot) {
+                const int *indices = slot->heap_idx ? slot->heap_idx : slot->inline_idx;
+                for (int k = 0; k < slot->count; k++) {
+                    if (eval_font_candidate(&priv->font_infos[indices[k]], fullname,
+                                            match_extended_family, &req, code,
+                                            name_match, &score_min, &selected))
+                        break;
+                }
             }
-
-            // Consider updating idx if score is better than current minimum
-            if (score < score_min) {
-                // Check if the font has the requested glyph.
-                // We are doing this here, for every font face, because
-                // coverage might differ between the variants of a font
-                // family. In practice, it is common that the regular
-                // style has the best coverage while bold/italic/etc
-                // variants cover less (e.g. FreeSans family).
-                // We want to be able to match even if the closest variant
-                // does not have the requested glyph, but another member
-                // of the family has the glyph.
-                if (!check_glyph(font, code))
-                    continue;
-
-                score_min = score;
-                selected = font;
+        } else {
+            for (int x = 0; x < priv->n_font; x++) {
+                if (eval_font_candidate(&priv->font_infos[x], fullname,
+                                        match_extended_family, &req, code,
+                                        name_match, &score_min, &selected))
+                    break;
             }
-
-            // Lowest possible score instantly matches; this is typical
-            // for fullname matches, but can also occur with family matches.
-            if (score == 0)
-                break;
         }
 
         // The list of names is sorted by priority. If we matched anything,
@@ -939,6 +1208,7 @@ char *ass_font_select(ASS_FontSelector *priv,
         stage = ASS_FONT_STAGE_DEFAULT_PATH;
         res = priv->path_default;
         *index = priv->index_default;
+        *uid = 0;
         ass_msg(priv->library, MSGL_WARN, "fontselect: Using default font: "
                 "(%s, %d, %d) -> %s, %d, %s", family, bold, italic,
                 priv->path_default, *index,
@@ -1055,6 +1325,8 @@ ass_embedded_fonts_add_provider(ASS_FontSelector *selector, size_t *num_emfonts)
     if (priv == NULL)
         return NULL;
 
+    selector->embedded_provider = priv;
+
     ASS_Library *lib = selector->library;
 
     if (lib->fonts_dir && lib->fonts_dir[0]) {
@@ -1114,10 +1386,20 @@ ass_fontselect_init(ASS_Library *library, FT_Library ftlibrary, size_t *num_emfo
     priv->library = library;
     priv->ftlibrary = ftlibrary;
     priv->uid = 1;
+    priv->fontdata_generation = library->fontdata_generation;
+    priv->dfp = dfp;
+    priv->active_dfp = ASS_FONTPROVIDER_NONE;
+    priv->name_index_valid = true;
+    priv->config = config ? strdup(config) : NULL;
+    priv->fonts_dir_snapshot = library->fonts_dir ? strdup(library->fonts_dir) : NULL;
     priv->family_default = family ? strdup(family) : NULL;
     priv->path_default = path ? strdup(path) : NULL;
     priv->index_default = 0;
 
+    if (config && !priv->config)
+        goto fail;
+    if (library->fonts_dir && !priv->fonts_dir_snapshot)
+        goto fail;
     if (family && !priv->family_default)
         goto fail;
     if (path && !priv->path_default)
@@ -1138,6 +1420,7 @@ ass_fontselect_init(ASS_Library *library, FT_Library ftlibrary, size_t *num_emfo
                     font_constructors[i].constructor(library, priv,
                                                      config, ftlibrary);
                 if (priv->default_provider) {
+                    priv->active_dfp = font_constructors[i].id;
                     ass_msg(library, MSGL_INFO, "Using font provider %s",
                             font_constructors[i].name);
                     break;
@@ -1157,8 +1440,18 @@ fail:
     if (priv->embedded_provider)
         ass_font_provider_free(priv->embedded_provider);
 
+    if (priv->default_path_hb_font)
+        hb_font_destroy(priv->default_path_hb_font);
+    if (priv->default_path_face)
+        FT_Done_Face(priv->default_path_face);
+
+    name_index_clear(priv);
+    free(priv->uid_to_idx);
+    free(priv->font_infos);
     free(priv->family_default);
     free(priv->path_default);
+    free(priv->config);
+    free(priv->fonts_dir_snapshot);
 
     free(priv);
 
@@ -1200,9 +1493,18 @@ void ass_fontselect_free(ASS_FontSelector *priv)
     if (priv->embedded_provider)
         ass_font_provider_free(priv->embedded_provider);
 
+    if (priv->default_path_hb_font)
+        hb_font_destroy(priv->default_path_hb_font);
+    if (priv->default_path_face)
+        FT_Done_Face(priv->default_path_face);
+
+    name_index_clear(priv);
+    free(priv->uid_to_idx);
     free(priv->font_infos);
     free(priv->path_default);
     free(priv->family_default);
+    free(priv->config);
+    free(priv->fonts_dir_snapshot);
 
     free(priv);
 }
@@ -1232,4 +1534,143 @@ size_t ass_update_embedded_fonts(ASS_FontSelector *selector, size_t num_loaded)
     for (size_t i = num_loaded; i < num_fontdata; i++)
         process_fontdata(selector->embedded_provider, i);
     return num_fontdata;
+}
+
+static bool str_eq_opt(const char *a, const char *b)
+{
+    if (!a && !b)
+        return true;
+    if (!a || !b)
+        return false;
+    return strcmp(a, b) == 0;
+}
+
+bool ass_fontselect_try_update(ASS_FontSelector *selector, size_t *num_emfonts,
+                               const char *family, const char *path,
+                               const char *config, ASS_DefaultFontProvider dfp)
+{
+    if (!selector)
+        return false;
+    ASS_Library *lib = selector->library;
+    if (selector->dfp != dfp)
+        return false;
+    if (!str_eq_opt(selector->config, config))
+        return false;
+    if (selector->fontdata_generation != lib->fontdata_generation)
+        return false;
+    if (!str_eq_opt(selector->fonts_dir_snapshot, lib->fonts_dir))
+        return false;
+    // If a fonts_dir is configured, fall back so load_fonts_from_dir re-scans it.
+    if (lib->fonts_dir && lib->fonts_dir[0])
+        return false;
+    if (lib->num_fontdata < *num_emfonts)
+        return false;
+
+    if (selector->default_provider) {
+#ifdef CONFIG_FONTCONFIG
+        if (selector->active_dfp == ASS_FONTPROVIDER_FONTCONFIG) {
+            if (!ass_fontconfig_update_provider(selector->default_provider))
+                return false;
+        } else
+#endif
+        {
+            return false;
+        }
+    } else if (dfp != ASS_FONTPROVIDER_NONE) {
+        return false;
+    }
+
+    if (!str_eq_opt(selector->family_default, family)) {
+        char *nf = family ? strdup(family) : NULL;
+        if (family && !nf)
+            return false;
+        free(selector->family_default);
+        selector->family_default = nf;
+    }
+    if (!str_eq_opt(selector->path_default, path)) {
+        char *np = path ? strdup(path) : NULL;
+        if (path && !np)
+            return false;
+        free(selector->path_default);
+        selector->path_default = np;
+        if (selector->default_path_hb_font) {
+            hb_font_destroy(selector->default_path_hb_font);
+            selector->default_path_hb_font = NULL;
+        }
+        if (selector->default_path_face) {
+            FT_Done_Face(selector->default_path_face);
+            selector->default_path_face = NULL;
+        }
+        selector->default_path_arabic = 0;
+    }
+
+    *num_emfonts = ass_update_embedded_fonts(selector, *num_emfonts);
+    selector->epoch++;
+    return true;
+}
+
+bool ass_fontselect_get_shared_face(ASS_FontSelector *selector, int uid,
+                                    FT_Face *out_face, struct hb_font_t **out_hb,
+                                    uint8_t *out_arabic, bool *out_metrics_set)
+{
+    if (!selector)
+        return false;
+    if (uid == 0) {
+        if (!selector->default_path_face)
+            return false;
+        if (FT_Reference_Face(selector->default_path_face))
+            return false;
+        *out_face = selector->default_path_face;
+        *out_hb = selector->default_path_hb_font
+            ? hb_font_reference(selector->default_path_hb_font) : NULL;
+        *out_arabic = selector->default_path_arabic;
+        *out_metrics_set = true;
+        return true;
+    }
+    if (uid < 0 || uid >= selector->uid_to_idx_cap)
+        return false;
+    int idx = selector->uid_to_idx[uid];
+    if (idx < 0 || idx >= selector->n_font)
+        return false;
+    ASS_FontInfo *info = &selector->font_infos[idx];
+    if (!info->shared_face)
+        return false;
+    if (FT_Reference_Face(info->shared_face))
+        return false;
+    *out_face = info->shared_face;
+    *out_hb = info->shared_hb_font ? hb_font_reference(info->shared_hb_font) : NULL;
+    *out_arabic = info->shared_arabic;
+    *out_metrics_set = info->shared_metrics_set;
+    return true;
+}
+
+void ass_fontselect_set_shared_face(ASS_FontSelector *selector, int uid,
+                                    FT_Face face, struct hb_font_t *hb_font,
+                                    uint8_t arabic)
+{
+    if (!selector || !face)
+        return;
+    if (uid == 0) {
+        if (!selector->default_path_face && !FT_Reference_Face(face)) {
+            selector->default_path_face = face;
+            selector->default_path_hb_font = hb_font ? hb_font_reference(hb_font) : NULL;
+            selector->default_path_arabic = arabic;
+        }
+        return;
+    }
+    if (uid < 0 || uid >= selector->uid_to_idx_cap)
+        return;
+    int idx = selector->uid_to_idx[uid];
+    if (idx < 0 || idx >= selector->n_font)
+        return;
+    ASS_FontInfo *info = &selector->font_infos[idx];
+    if (!info->shared_face) {
+        if (FT_Reference_Face(face))
+            return;
+        info->shared_face = face;
+    }
+    if (!info->shared_hb_font && hb_font)
+        info->shared_hb_font = hb_font_reference(hb_font);
+    info->shared_arabic = arabic;
+    info->shared_metrics_set = true;
 }
