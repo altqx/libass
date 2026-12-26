@@ -69,11 +69,22 @@ struct ass_shaper {
 
     hb_font_funcs_t *font_funcs;
     hb_buffer_t *buf;
-    hb_shape_plan_t *last_plan;
-    hb_segment_properties_t last_props;
-    hb_feature_t last_features[NUM_FEATURES];
-    hb_font_t *last_font;
-    FaceSizeMetricsHashKey last_font_key;
+
+#define SHAPER_FONT_CACHE_SIZE 16
+#define SHAPER_PLAN_CACHE_SIZE 16
+    struct {
+        hb_font_t *font;
+        FaceSizeMetricsHashKey key;
+    } font_cache[SHAPER_FONT_CACHE_SIZE];
+    unsigned font_cache_evict;
+
+    struct {
+        hb_shape_plan_t *plan;
+        hb_face_t *face;
+        hb_segment_properties_t props;
+        hb_feature_t features[NUM_FEATURES];
+    } plan_cache[SHAPER_PLAN_CACHE_SIZE];
+    unsigned plan_cache_evict;
 
 #ifdef USE_FRIBIDI_EX_API
     FriBidiBracketType *btypes;
@@ -82,11 +93,19 @@ struct ass_shaper {
 #endif
 
     char whole_text_layout;
+    bool fast_ltr;
 };
+
+#define SHAPER_ADV_CACHE_SIZE 256
+typedef struct {
+    uint32_t glyph_plus1;
+    hb_position_t advance;
+} ShaperAdvEntry;
 
 struct ass_shaper_metrics_data {
     Cache *metrics_cache;
     FaceSizeMetricsHashKey hash_key;
+    ShaperAdvEntry h_adv_cache[SHAPER_ADV_CACHE_SIZE];
 };
 
 /**
@@ -146,9 +165,14 @@ static bool check_par_allocations(ASS_Shaper *shaper, size_t n_pars)
  */
 void ass_shaper_free(ASS_Shaper *shaper)
 {
-    hb_shape_plan_destroy(shaper->last_plan);
-    hb_font_destroy(shaper->last_font);
-    ass_cache_dec_ref(shaper->last_font_key.font);
+    for (int i = 0; i < SHAPER_PLAN_CACHE_SIZE; i++) {
+        hb_shape_plan_destroy(shaper->plan_cache[i].plan);
+        hb_face_destroy(shaper->plan_cache[i].face);
+    }
+    for (int i = 0; i < SHAPER_FONT_CACHE_SIZE; i++) {
+        hb_font_destroy(shaper->font_cache[i].font);
+        ass_cache_dec_ref(shaper->font_cache[i].key.font);
+    }
     free(shaper->ctypes);
 #ifdef USE_FRIBIDI_EX_API
     free(shaper->btypes);
@@ -314,16 +338,17 @@ get_glyph_nominal(hb_font_t *font, void *font_data, hb_codepoint_t unicode,
     struct ass_shaper_metrics_data *metrics_priv = font_data;
     ASS_Font *ass_font = metrics_priv->hash_key.font;
     int face_index = metrics_priv->hash_key.face_index;
-    FT_Face face = ass_font->faces[face_index];
 
-    *glyph = ass_font_index_magic_cached(face, ass_font->faces_arabic_charset[face_index], unicode);
-    if (*glyph)
-        *glyph = FT_Get_Char_Index(face, *glyph);
+    *glyph = ass_font_get_face_gid(ass_font, face_index, unicode);
     if (!*glyph)
         return false;
 
     // rotate glyph advances for @fonts while we still know the Unicode codepoints
-    get_cached_metrics(metrics_priv, unicode, *glyph);
+    if (ass_font->desc.vertical && unicode >= VERTICAL_LOWER_BOUND) {
+        get_cached_metrics(metrics_priv, unicode, *glyph);
+        unsigned slot = ((*glyph) * 2654435761u) >> 24;
+        metrics_priv->h_adv_cache[slot].glyph_plus1 = 0;
+    }
     return true;
 }
 
@@ -343,7 +368,11 @@ get_glyph_variation(hb_font_t *font, void *font_data, hb_codepoint_t unicode,
         return false;
 
     // rotate glyph advances for @fonts while we still know the Unicode codepoints
-    get_cached_metrics(metrics_priv, unicode, *glyph);
+    if (ass_font->desc.vertical && unicode >= VERTICAL_LOWER_BOUND) {
+        get_cached_metrics(metrics_priv, unicode, *glyph);
+        unsigned slot = ((*glyph) * 2654435761u) >> 24;
+        metrics_priv->h_adv_cache[slot].glyph_plus1 = 0;
+    }
     return true;
 }
 
@@ -352,11 +381,18 @@ cached_h_advance(hb_font_t *font, void *font_data, hb_codepoint_t glyph,
                  void *user_data)
 {
     struct ass_shaper_metrics_data *metrics_priv = font_data;
-    FT_Glyph_Metrics *metrics = get_cached_metrics(metrics_priv, 0, glyph);
-    if (!metrics)
-        return 0;
+    unsigned slot = (glyph * 2654435761u) >> 24;
+    if (glyph != UINT32_MAX &&
+        metrics_priv->h_adv_cache[slot].glyph_plus1 == glyph + 1)
+        return metrics_priv->h_adv_cache[slot].advance;
 
-    return metrics->horiAdvance;
+    FT_Glyph_Metrics *metrics = get_cached_metrics(metrics_priv, 0, glyph);
+    hb_position_t adv = metrics ? metrics->horiAdvance : 0;
+    if (glyph != UINT32_MAX) {
+        metrics_priv->h_adv_cache[slot].glyph_plus1 = glyph + 1;
+        metrics_priv->h_adv_cache[slot].advance = adv;
+    }
+    return adv;
 }
 
 static hb_position_t
@@ -484,10 +520,13 @@ static hb_font_t *get_hb_font(ASS_Shaper *shaper, GlyphInfo *info)
         .face_index = info->face_index,
         .size = info->font_size,
     };
-    if (shaper->last_font && shaper->last_font_key.font == key.font &&
-        shaper->last_font_key.size == key.size &&
-        shaper->last_font_key.face_index == key.face_index)
-        return hb_font_reference(shaper->last_font);
+    for (int i = 0; i < SHAPER_FONT_CACHE_SIZE; i++) {
+        if (shaper->font_cache[i].font &&
+            shaper->font_cache[i].key.font == key.font &&
+            shaper->font_cache[i].key.size == key.size &&
+            shaper->font_cache[i].key.face_index == key.face_index)
+            return hb_font_reference(shaper->font_cache[i].font);
+    }
 
     FT_Size_Metrics *m = ass_cache_get(shaper->face_size_metrics_cache, &key, NULL);
     if (!m)
@@ -510,12 +549,11 @@ static hb_font_t *get_hb_font(ASS_Shaper *shaper, GlyphInfo *info)
 
     update_hb_size(hb_font, font->faces[info->face_index], m);
 
-    hb_shape_plan_destroy(shaper->last_plan);
-    shaper->last_plan = NULL;
-    hb_font_destroy(shaper->last_font);
-    ass_cache_dec_ref(shaper->last_font_key.font);
-    shaper->last_font = hb_font_reference(hb_font);
-    shaper->last_font_key = key;
+    unsigned slot = shaper->font_cache_evict++ & (SHAPER_FONT_CACHE_SIZE - 1);
+    hb_font_destroy(shaper->font_cache[slot].font);
+    ass_cache_dec_ref(shaper->font_cache[slot].key.font);
+    shaper->font_cache[slot].font = hb_font_reference(hb_font);
+    shaper->font_cache[slot].key = key;
     ass_cache_inc_ref(key.font);
     return hb_font;
 }
@@ -739,16 +777,31 @@ static bool shape_harfbuzz(ASS_Shaper *shaper, GlyphInfo *glyphs, size_t len)
         hb_buffer_set_segment_properties(buf, &props);
 
         set_run_features(shaper, glyphs + offset);
-        if (!shaper->last_plan ||
-            !hb_segment_properties_equal(&props, &shaper->last_props) ||
-            memcmp(shaper->features, shaper->last_features, sizeof(shaper->last_features))) {
-            hb_shape_plan_destroy(shaper->last_plan);
-            shaper->last_plan = hb_shape_plan_create_cached(hb_font_get_face(font),
-                    &props, shaper->features, shaper->n_features, shapers);
-            shaper->last_props = props;
-            memcpy(shaper->last_features, shaper->features, sizeof(shaper->last_features));
+        hb_face_t *hb_face = hb_font_get_face(font);
+        hb_shape_plan_t *plan = NULL;
+        for (int p_i = 0; p_i < SHAPER_PLAN_CACHE_SIZE; p_i++) {
+            if (shaper->plan_cache[p_i].plan &&
+                shaper->plan_cache[p_i].face == hb_face &&
+                hb_segment_properties_equal(&props, &shaper->plan_cache[p_i].props) &&
+                memcmp(shaper->features, shaper->plan_cache[p_i].features,
+                       sizeof(shaper->features)) == 0) {
+                plan = shaper->plan_cache[p_i].plan;
+                break;
+            }
         }
-        hb_shape_plan_execute(shaper->last_plan, font, buf, shaper->features, shaper->n_features);
+        if (!plan) {
+            unsigned pslot = shaper->plan_cache_evict++ & (SHAPER_PLAN_CACHE_SIZE - 1);
+            hb_shape_plan_destroy(shaper->plan_cache[pslot].plan);
+            hb_face_destroy(shaper->plan_cache[pslot].face);
+            plan = hb_shape_plan_create_cached(hb_face,
+                    &props, shaper->features, shaper->n_features, shapers);
+            shaper->plan_cache[pslot].plan = plan;
+            shaper->plan_cache[pslot].face = hb_face_reference(hb_face);
+            shaper->plan_cache[pslot].props = props;
+            memcpy(shaper->plan_cache[pslot].features, shaper->features,
+                   sizeof(shaper->features));
+        }
+        hb_shape_plan_execute(plan, font, buf, shaper->features, shaper->n_features);
 
         shape_harfbuzz_process_run(glyphs, buf,
                 shaper->whole_text_layout ? 0 : offset - lead_context);
@@ -776,7 +829,13 @@ void ass_shaper_determine_script(ASS_Shaper *shaper, GlyphInfo *glyphs,
     // determine script (forward scan)
     for (i = 0; i < len; i++) {
         GlyphInfo *info = glyphs + i;
-        info->script = hb_unicode_script(ufuncs, info->symbol);
+        unsigned sym = info->symbol;
+        if ((sym >= 'A' && sym <= 'Z') || (sym >= 'a' && sym <= 'z'))
+            info->script = HB_SCRIPT_LATIN;
+        else if (sym < 0x80)
+            info->script = HB_SCRIPT_COMMON;
+        else
+            info->script = hb_unicode_script(ufuncs, sym);
 
         // common/inherit codepoints inherit script from context
         if (info->script == HB_SCRIPT_COMMON ||
@@ -831,13 +890,9 @@ static void shape_fribidi(ASS_Shaper *shaper, GlyphInfo *glyphs, size_t len)
         GlyphInfo *info = glyphs + i;
         if (!info->font)
             continue;
-        FT_Face face = info->font->faces[info->face_index];
         info->symbol = shaper->event_text[i];
-        info->glyph_index = ass_font_index_magic_cached(
-            face, info->font->faces_arabic_charset[info->face_index],
-            shaper->event_text[i]);
-        if (info->glyph_index)
-            info->glyph_index = FT_Get_Char_Index(face, info->glyph_index);
+        info->glyph_index = ass_font_get_face_gid(
+            info->font, info->face_index, shaper->event_text[i]);
     }
 }
 
@@ -992,53 +1047,71 @@ bool ass_shaper_shape(ASS_Shaper *shaper, TextInfo *text_info)
     if (!check_codepoint_allocations(shaper, text_info->length))
         return false;
 
-    for (i = 0; i < text_info->length; i++)
-        shaper->event_text[i] = glyphs[i].symbol;
-
-    fribidi_get_bidi_types(shaper->event_text,
-            text_info->length, shaper->ctypes);
-
-    int n_pars = 1;
-    for (i = 0; i < text_info->length - 1 && i < SIZE_MAX; i++)
-        if (shaper->ctypes[i] == FRIBIDI_TYPE_BS)
-            n_pars++;
-
-    if (!check_par_allocations(shaper, n_pars))
-        return false;
-
-#ifdef USE_FRIBIDI_EX_API
-    if (shaper->bidi_brackets) {
-        fribidi_get_bracket_types(shaper->event_text,
-                text_info->length, shaper->ctypes, shaper->btypes);
-    }
-#endif
-
-    // Get bidi embedding levels
-    last_break = 0;
-    pdir = shaper->pbase_dir;
+    bool fast_ltr = (shaper->shaping_level != ASS_SHAPING_SIMPLE) &&
+                    (shaper->base_direction == FRIBIDI_PAR_LTR ||
+                     shaper->base_direction == FRIBIDI_PAR_ON);
     for (i = 0; i < text_info->length; i++) {
-        // Embedding levels must be calculated one bidi "paragraph" at a time
-        if (i == text_info->length - 1 ||
-                shaper->ctypes[i] == FRIBIDI_TYPE_BS ||
-                (!shaper->whole_text_layout &&
-                    (glyphs[i + 1].starts_new_run || glyphs[i].hspacing))) {
-            dir = shaper->base_direction;
+        uint32_t c = glyphs[i].symbol;
+        shaper->event_text[i] = c;
+        if (fast_ltr) {
+            if (!((c >= 0x20 && c <= 0x7E) ||
+                  (c >= 0xA0 && c < 0x0590) ||
+                  (c >= 0x3000 && c <= 0x9FFF) ||
+                  (c >= 0xAC00 && c <= 0xD7AF) ||
+                  c == '\n'))
+                fast_ltr = false;
+        }
+    }
+
+    shaper->fast_ltr = fast_ltr;
+    if (fast_ltr) {
+        memset(shaper->emblevels, 0, text_info->length * sizeof(*shaper->emblevels));
+    } else {
+        fribidi_get_bidi_types(shaper->event_text,
+                text_info->length, shaper->ctypes);
+
+        int n_pars = 1;
+        for (i = 0; i < text_info->length - 1 && i < SIZE_MAX; i++)
+            if (shaper->ctypes[i] == FRIBIDI_TYPE_BS)
+                n_pars++;
+
+        if (!check_par_allocations(shaper, n_pars))
+            return false;
+
 #ifdef USE_FRIBIDI_EX_API
-            FriBidiBracketType *btypes = NULL;
-            if (shaper->bidi_brackets)
-                btypes = shaper->btypes + last_break;
-            ret = fribidi_get_par_embedding_levels_ex(
-                    shaper->ctypes + last_break, btypes,
-                    i - last_break + 1, &dir, shaper->emblevels + last_break);
-#else
-            ret = fribidi_get_par_embedding_levels(shaper->ctypes + last_break,
-                    i - last_break + 1, &dir, shaper->emblevels + last_break);
+        if (shaper->bidi_brackets) {
+            fribidi_get_bracket_types(shaper->event_text,
+                    text_info->length, shaper->ctypes, shaper->btypes);
+        }
 #endif
-            if (ret == 0)
-                return false;
-            last_break = i + 1;
-            if (shaper->whole_text_layout)
-                *pdir++ = dir;
+
+        // Get bidi embedding levels
+        last_break = 0;
+        pdir = shaper->pbase_dir;
+        for (i = 0; i < text_info->length; i++) {
+            // Embedding levels must be calculated one bidi "paragraph" at a time
+            if (i == text_info->length - 1 ||
+                    shaper->ctypes[i] == FRIBIDI_TYPE_BS ||
+                    (!shaper->whole_text_layout &&
+                        (glyphs[i + 1].starts_new_run || glyphs[i].hspacing))) {
+                dir = shaper->base_direction;
+#ifdef USE_FRIBIDI_EX_API
+                FriBidiBracketType *btypes = NULL;
+                if (shaper->bidi_brackets)
+                    btypes = shaper->btypes + last_break;
+                ret = fribidi_get_par_embedding_levels_ex(
+                        shaper->ctypes + last_break, btypes,
+                        i - last_break + 1, &dir, shaper->emblevels + last_break);
+#else
+                ret = fribidi_get_par_embedding_levels(shaper->ctypes + last_break,
+                        i - last_break + 1, &dir, shaper->emblevels + last_break);
+#endif
+                if (ret == 0)
+                    return false;
+                last_break = i + 1;
+                if (shaper->whole_text_layout)
+                    *pdir++ = dir;
+            }
         }
     }
 
@@ -1129,6 +1202,9 @@ FriBidiStrIndex *ass_shaper_reorder(ASS_Shaper *shaper, TextInfo *text_info)
     // Initialize reorder map
     for (i = 0; i < text_info->length; i++)
         shaper->cmap[i] = i;
+
+    if (shaper->fast_ltr)
+        return shaper->cmap;
 
     // Create reorder map line-by-line or run-by-run
     int last_break = 0;

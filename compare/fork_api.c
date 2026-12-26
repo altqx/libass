@@ -1443,6 +1443,245 @@ static void test_core_perf_invariants(void)
     free(sbuf);
 }
 
+static void check_pair_times(const char *label, const char *script,
+                             const long long *times, size_t n_times)
+{
+    ASS_Track *ta = ass_read_memory(library, (char *) script, strlen(script), NULL);
+    ASS_Track *tb = ass_read_memory(library, (char *) script, strlen(script), NULL);
+    ASS_Renderer *ra = new_renderer(library);
+    ASS_Renderer *rb = new_renderer(library);
+    CHECK(ta && tb && ra && rb, "%s setup", label);
+    // Disable event cache on rb (< 1 MiB composite cap) as uncached reference
+    ass_set_cache_limits(rb, 100, 1);
+
+    for (size_t i = 0; i < n_times; i++) {
+        ASS_Image *ia = ass_render_frame(ra, ta, times[i], NULL);
+        ASS_Image *ib = ass_render_frame(rb, tb, times[i], NULL);
+        CHECK(same_images(ia, ib), "%s parity at step %zu (t=%lld)", label, i, times[i]);
+    }
+
+    ass_free_track(ta);
+    ass_renderer_done(ra);
+    ass_renderer_done(rb);
+    ass_free_track(tb);
+}
+
+static void test_pr_l3_invariants(void)
+{
+    // 1. EVENT_CACHE_COLOR_T: \t color/alpha edge cases, boundary alpha 0/255,
+    //    Outline=0 Shadow=2 alpha 0xFF->0x00, BorderStyle=3, per-syllable merge/split,
+    //    static override after \t, reversed \t, \t+\fad, non-color downgrade
+    {
+        const char *script =
+            "[Script Info]\nPlayResX: 640\nPlayResY: 360\nScaledBorderAndShadow: yes\n"
+            "[V4+ Styles]\n"
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+            "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+            "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+            "MarginL, MarginR, MarginV, Encoding\n"
+            "Style: Default,Noto Sans,24,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,"
+            "0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n"
+            "Style: NoBordShad,Noto Sans,24,&HFFFFFFFF,&H0000FFFF,&H00000000,&H40000000,"
+            "0,0,0,0,100,100,0,0,1,0,3,2,10,10,10,1\n"
+            "Style: BoxStyle,Noto Sans,24,&H00FFFFFF,&H0000FFFF,&H00222222,&H80000000,"
+            "0,0,0,0,100,100,0,0,3,2,2,2,10,10,10,1\n"
+            "[Events]\n"
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            "Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(320,40)\\t(500,2500,\\1c&H0044FF&\\3c&HFF2200&\\4c&H118822&)}Color transition\n"
+            "Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(320,80)\\1a&H00&\\t(500,2500,\\1a&HFF&\\3a&H80&\\4a&HC0&)}Alpha crosses 0 and 255\n"
+            "Dialogue: 0,0:00:00.00,0:00:05.00,NoBordShad,,0,0,0,,{\\pos(320,120)\\t(500,2500,\\1a&H00&)}NoBordShad appears\n"
+            "Dialogue: 0,0:00:00.00,0:00:05.00,BoxStyle,,0,0,0,,{\\pos(320,160)\\t(500,2500,\\1c&H00FF00&\\alpha&H80&)}Box border style 3\n"
+            "Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(320,200)\\1c&HFFFFFF&}Pre {\\t(800,1600,\\1c&H00AAFF&)}Mid {\\t(1600,2400,\\1c&HFF00AA&)}Post {\\1c&HFFFFFF&}StaticAfter\n"
+            "Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(320,240)\\t(1500,500,\\1c&H0000FF&)}Reversed t1>t2\n"
+            "Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(320,280)\\fad(600,600)\\t(400,2000,\\1c&H00FF88&)}ColorT plus Fade\n"
+            "Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\pos(320,320)\\t(0,2000,\\1c&H00FF00&\\fscx120)}NonColor downgrade\n";
+
+        const long long times[] = {
+            0, 200, 500, 516, 800, 900, 1200, 1500, 1600, 1800, 2400, 2500, 3000, 4500,
+            // seek backwards across merge/split and alpha boundaries
+            1500, 800, 500, 0, 2500
+        };
+        check_pair_times("color_t", script, times, sizeof(times) / sizeof(times[0]));
+    }
+
+    // 2. EVENT_CACHE_KARAOKE: \k, \kf, \K, \ko, \kt, Arabic, CJK, rotated 90-270 RTL fill,
+    //    \kf+\fad, and 30+ syllables
+    {
+        char kbuf[8192];
+        size_t pos = (size_t) snprintf(kbuf, sizeof(kbuf),
+            "[Script Info]\nPlayResX: 640\nPlayResY: 360\nScaledBorderAndShadow: yes\n"
+            "[V4+ Styles]\n"
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+            "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+            "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+            "MarginL, MarginR, MarginV, Encoding\n"
+            "Style: Default,Noto Sans,22,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,"
+            "0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n"
+            "Style: Arabic,Forktest Arabic,24,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,"
+            "0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n"
+            "Style: CJK,Noto Sans CJK KR,22,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,"
+            "0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n"
+            "[Events]\n"
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            "Dialogue: 0,0:00:00.00,0:00:06.00,Default,,0,0,0,,{\\pos(320,40)}{\\kf40}Ka{\\kf40}ra{\\kf40}o{\\kf40}ke {\\K40}Fill\n"
+            "Dialogue: 0,0:00:00.00,0:00:06.00,Default,,0,0,0,,{\\pos(320,80)}{\\k30}Hard {\\ko40}Out{\\kt150}{\\k30}Jump\n"
+            "Dialogue: 0,0:00:00.00,0:00:06.00,Default,,0,0,0,,{\\pos(320,130)\\frz180}{\\kf50}Rot{\\kf50}RTL{\\kf50}Fill\n"
+            "Dialogue: 0,0:00:00.00,0:00:06.00,Default,,0,0,0,,{\\pos(320,180)\\fad(300,300)}{\\kf40}Fade{\\kf40}Plus{\\kf40}Kara\n"
+            "Dialogue: 0,0:00:00.00,0:00:06.00,Arabic,,0,0,0,,{\\pos(320,230)}{\\kf40}\xd9\x85\xd8\xb1{\\kf40}\xd8\xad\xd8\xa8{\\kf40}\xd8\xa7\n"
+            "Dialogue: 0,0:00:00.00,0:00:06.00,CJK,,0,0,0,,{\\pos(320,280)}{\\kf40}\xed\x95\x9c{\\kf40}\xea\xb8\x80{\\kf40}\xed\x85\x8c\n"
+            "Dialogue: 0,0:00:00.00,0:00:06.00,Default,,0,0,0,,{\\pos(320,330)}");
+        for (int s = 0; s < 32; s++) {
+            pos += (size_t) snprintf(kbuf + pos, sizeof(kbuf) - pos, "{\\kf12}%c", 'A' + (s % 26));
+        }
+        pos += (size_t) snprintf(kbuf + pos, sizeof(kbuf) - pos, "\n");
+        const long long times[] = {
+            0, 100, 200, 350, 500, 700, 900, 1200, 1600, 2200, 3500, 5800,
+            // seek backwards to test RTL unswap and earlier syllables
+            700, 200, 0
+        };
+        check_pair_times("karaoke", kbuf, times, sizeof(times) / sizeof(times[0]));
+    }
+
+    // 3. EVENT_CACHE_TRANSLATE: integer & subpixel \move, diagonal \move, rotated \move,
+    //    \move+\org+\frz exclusion, \move+\fad, \move+\clip, vector clip & BorderStyle=4 exclusions,
+    //    Banner RL/LR, Scroll up/down
+    {
+        const char *script =
+            "[Script Info]\nPlayResX: 640\nPlayResY: 360\nScaledBorderAndShadow: yes\n"
+            "[V4+ Styles]\n"
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+            "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+            "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+            "MarginL, MarginR, MarginV, Encoding\n"
+            "Style: Default,Noto Sans,20,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,"
+            "0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n"
+            "Style: BS4,Noto Sans,20,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,"
+            "0,0,0,0,100,100,0,0,4,2,2,2,10,10,10,1\n"
+            "[Events]\n"
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            "Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\move(500,40,100,40,0,4000)}Smooth 1D horizontal move\n"
+            "Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\move(100,60,500,300,0,4000)}Diagonal subpixel move\n"
+            "Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\frz12\\move(520,100,120,100,0,4000)}Rotated move no org\n"
+            "Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\org(320,180)\\frz25\\move(520,140,120,140,0,4000)}Rotated move with org\n"
+            "Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\fad(400,400)\\clip(150,0,500,360)\\move(550,180,50,180,0,4000)}Move plus fade plus clip\n"
+            "Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\clip(m 150 150 l 450 150 450 250 150 250)\\move(550,220,50,220,0,4000)}Move vector clip\n"
+            "Dialogue: 0,0:00:00.00,0:00:05.00,BS4,,0,0,0,,{\\move(550,260,50,260,0,4000)}Move border style 4\n"
+            "Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,30,Banner;12;0;0,Banner scrolling right to left\n"
+            "Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,70,Banner;12;1;0,Banner scrolling left to right\n"
+            "Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,Scroll up;20;340;15,Scroll up credits line\n"
+            "Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,Scroll down;20;340;15,Scroll down credits line\n";
+
+        // 24 frames (16ms steps) exercises > 8 subpixel phases + phase repeats!
+        long long times[26];
+        for (int i = 0; i < 24; i++)
+            times[i] = 100 + i * 16;
+        times[24] = 4500; // clamped end of \move
+        times[25] = 100;  // seek back
+        check_pair_times("translate", script, times, 26);
+    }
+
+    // 4. check_cache_limits past composite cache cap (stale-first prune + clear)
+    {
+        size_t cap = 65536;
+        char *buf = xmalloc(cap);
+        size_t pos = (size_t) snprintf(buf, cap,
+            "[Script Info]\nPlayResX: 640\nPlayResY: 360\nScaledBorderAndShadow: yes\n"
+            "[V4+ Styles]\n"
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+            "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+            "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+            "MarginL, MarginR, MarginV, Encoding\n"
+            "Style: Default,Noto Sans,36,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,"
+            "0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n"
+            "[Events]\n"
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n");
+        for (int i = 0; i < 120; i++) {
+            int t0 = (i / 4) * 200;
+            int t1 = t0 + 200;
+            pos += (size_t) snprintf(buf + pos, cap - pos,
+                "Dialogue: 0,0:00:%02d.%02d,0:00:%02d.%02d,Default,,0,0,0,,{\\pos(320,%d)}Cache pressure event line #%d filling composites\n",
+                t0 / 1000, (t0 % 1000) / 10, t1 / 1000, (t1 % 1000) / 10,
+                50 + (i % 4) * 80, i);
+        }
+        pos += (size_t) snprintf(buf + pos, cap - pos,
+            "Dialogue: 0,0:00:00.00,0:00:10.00,Default,,0,0,0,,{\\pos(320,180)}Long lived static event\n"
+            "Dialogue: 0,0:00:00.00,0:00:10.00,Default,,0,0,0,,{\\move(600,260,40,260,0,10000)}Long lived moving event\n");
+
+        ASS_Track *ta = ass_read_memory(library, buf, pos, NULL);
+        ASS_Track *tb = ass_read_memory(library, buf, pos, NULL);
+        ASS_Renderer *ra = new_renderer(library);
+        ASS_Renderer *rb = new_renderer(library);
+        // ra: 4 MiB bitmap cap -> 2 MiB composite cap (triggers stale prune & clear!)
+        ass_set_cache_limits(ra, 10000, 4);
+        ass_set_cache_limits(rb, 100, 1);
+        for (long long t = 50; t <= 7000; t += 200) {
+            CHECK(same_images(ass_render_frame(ra, ta, t, NULL),
+                              ass_render_frame(rb, tb, t, NULL)),
+                  "cache limits prune parity at t=%lld", t);
+        }
+        ass_free_track(ta);
+        ass_renderer_done(ra);
+        ass_renderer_done(rb);
+        ass_free_track(tb);
+        free(buf);
+    }
+
+    // 5. 2,000 colliding events (steady + top/bottom + negative Y coordinates)
+    {
+        size_t cap = 200000;
+        char *buf = xmalloc(cap);
+        size_t pos = (size_t) snprintf(buf, cap,
+            "[Script Info]\nPlayResX: 640\nPlayResY: 360\n"
+            "[V4+ Styles]\n"
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+            "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+            "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+            "MarginL, MarginR, MarginV, Encoding\n"
+            "Style: Default,Noto Sans,12,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,"
+            "0,0,0,0,100,100,0,0,1,1,0,2,5,5,5,1\n"
+            "[Events]\n"
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n");
+        for (int i = 0; i < 2000; i++) {
+            int an = (i % 5 == 0) ? 8 : 2;
+            pos += (size_t) snprintf(buf + pos, cap - pos,
+                "Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\an%d}Line %d\n",
+                an, i);
+        }
+        const long long times[] = { 100, 200, 300 };
+        check_pair_times("collisions_2000", buf, times, 3);
+        free(buf);
+    }
+
+    // 6. Mixed-script / multi-font uncached shaping + @font vertical + bidi
+    {
+        const char *script =
+            "[Script Info]\nPlayResX: 640\nPlayResY: 360\n"
+            "[V4+ Styles]\n"
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+            "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+            "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+            "MarginL, MarginR, MarginV, Encoding\n"
+            "Style: Default,Noto Sans,22,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,"
+            "0,0,0,0,100,100,0,0,1,1,1,2,10,10,10,1\n"
+            "Style: Vert,@Noto Sans CJK KR,22,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,"
+            "0,0,0,0,100,100,0,0,1,1,1,2,10,10,10,1\n"
+            "[Events]\n"
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            "Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\pos(320,60)\\t(0,2000,\\fscx108)}"
+            "{\\fnNoto Sans}Abc (123) {\\fnNoto Sans CJK KR}\xed\x95\x9c\xea\xb8\x80 "
+            "{\\fnForktest Arabic}\xd9\x85\xd8\xb1\xd8\xad\xd8\xa8\xd8\xa7 456 "
+            "{\\fnNoto Sans Devanagari}\xe0\xa4\xa8\xe0\xa4\xae\xe0\xa4\xb8\xe0\xa5\x8d\xe0\xa4\xa4\xe0\xa5\x87 "
+            "{\\fnNoto Sans Thai}\xe0\xb8\xaa\xe0\xb8\xa7\xe0\xb8\xb1\xe0\xb8\xaa\xe0\xb8\x94\xe0\xb8\xb5\n"
+            "Dialogue: 0,0:00:00.00,0:00:02.00,Vert,,0,0,0,,{\\pos(320,160)\\frz-90\\t(0,2000,\\fscx105)}"
+            "A\xed\x95\x9c\xea\xb8\x80" "B\n"
+            "Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\pos(320,260)\\t(0,2000,\\fscx105)}"
+            "12345 (678) [90] pure-LTR digits & punctuation\n";
+
+        const long long times[] = { 100, 500, 1000, 1500 };
+        check_pair_times("mixed_shaper", script, times, 4);
+    }
+}
+
 int main(int argc, char *argv[])
 {
     if (argc > 1)
@@ -1469,6 +1708,7 @@ int main(int argc, char *argv[])
     test_frame_dispatch();
     test_add_font_ref();
     test_core_perf_invariants();
+    test_pr_l3_invariants();
 
     ass_renderer_done(renderer);
     ass_library_done(library);

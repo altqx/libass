@@ -123,6 +123,7 @@ static void render_context_done(RenderContext *state)
     if (state->shaper)
         ass_shaper_free(state->shaper);
 
+    free(state->event_color_ops);
     text_info_done(&state->text_info);
 }
 
@@ -556,7 +557,8 @@ render_glyph(ImageContext *state, Bitmap *bm, int dst_x, int dst_y,
 
 static bool quantize_transform(double m[3][3], ASS_Vector *pos,
                                ASS_DVector *offset, bool first,
-                               BitmapHashKey *key)
+                               BitmapHashKey *key,
+                               double *c0_out, int32_t *qr0_out)
 {
     // Full transform:
     // x_out = (m_xx * x + m_xy * y + m_xz) / z,
@@ -694,6 +696,12 @@ static bool quantize_transform(double m[3][3], ASS_Vector *pos,
     if (first && offset) {
         offset->x = center[0] - qr[0];
         offset->y = center[1] - qr[1];
+    }
+    if (first && c0_out && qr0_out) {
+        c0_out[0] = center[0];
+        c0_out[1] = center[1];
+        qr0_out[0] = qr[0];
+        qr0_out[1] = qr[1];
     }
     *pos = (ASS_Vector) {
         .x = qr[0] >> SUBPIXEL_ORDER,
@@ -860,7 +868,7 @@ static void prepare_vector_clip(RenderContext *state, ImageContext *context)
     BitmapHashKey key;
     key.outline = ass_cache_get(render_priv->cache.outline_cache, &ol_key, render_priv);
     if (!key.outline || !key.outline->valid ||
-            !quantize_transform(m, &pos, NULL, true, &key))
+            !quantize_transform(m, &pos, NULL, true, &key, NULL, NULL))
         return;
 
     context->mask = ass_cache_get(render_priv->cache.bitmap_cache, &key, state);
@@ -1286,10 +1294,13 @@ void ass_reset_render_context(RenderContext *state, ASS_Style *style)
 
     init_font_scale(state);
 
-    state->c[0] = style->PrimaryColour;
-    state->c[1] = style->SecondaryColour;
-    state->c[2] = style->OutlineColour;
-    state->c[3] = style->BackColour;
+    state->c[0] = state->color_init_c[0] = style->PrimaryColour;
+    state->c[1] = state->color_init_c[1] = style->SecondaryColour;
+    state->c[2] = state->color_init_c[2] = style->OutlineColour;
+    state->c[3] = state->color_init_c[3] = style->BackColour;
+    state->n_color_ops = 0;
+    state->color_ops_dirty = false;
+    state->last_color_ops_start = 0;
     state->flags =
         (style->Underline ? DECO_UNDERLINE : 0) |
         (style->StrikeOut ? DECO_STRIKETHROUGH : 0);
@@ -1351,8 +1362,16 @@ init_render_context(RenderContext *state, ASS_Event *event)
     state->effect_skip_timing = 0;
     state->reset_effect = false;
     state->event_cache_kind = EVENT_CACHE_STATIC;
+    state->event_has_fade = false;
+    state->has_move_tag = false;
+    state->scroll_delay_x = 0;
+    state->scroll_delay_y = 0;
     state->fade_a1 = state->fade_a2 = state->fade_a3 = 0;
     state->fade_t1 = state->fade_t2 = state->fade_t3 = state->fade_t4 = 0;
+    state->n_color_ops = 0;
+    state->color_ops_dirty = false;
+    state->last_color_ops_start = 0;
+    state->event_color_ops_len = 0;
 
     ass_apply_transition_effects(state);
     state->explicit = state->evt_type != EVENT_NORMAL ||
@@ -1543,6 +1562,18 @@ static void calc_transform_matrix(RenderContext *state,
 {
     ASS_Renderer *render_priv = state->renderer;
 
+    if (info->frx == 0.0 && info->fry == 0.0 && info->frz == 0.0 &&
+        info->fax == 0.0 && info->fay == 0.0) {
+        double dist = 20000 * state->blur_scale_y;
+        double scale_x = dist * render_priv->par_scale_x;
+        double offs_x = info->pos.x - info->shift.x * render_priv->par_scale_x;
+        double offs_y = (double) info->pos.y - info->shift.y;
+        m[0][0] = scale_x; m[0][1] = 0.0;  m[0][2] = dist * offs_x + info->shift.x * scale_x;
+        m[1][0] = 0.0;     m[1][1] = dist; m[1][2] = dist * offs_y + info->shift.y * dist;
+        m[2][0] = 0.0;     m[2][1] = 0.0;  m[2][2] = dist;
+        return;
+    }
+
     double frx = ASS_PI / 180 * info->frx;
     double fry = ASS_PI / 180 * info->fry;
     double frz = ASS_PI / 180 * info->frz;
@@ -1599,7 +1630,8 @@ static void
 get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
                  int32_t *leftmost_x,
                  ASS_Vector *pos, ASS_Vector *pos_o,
-                 ASS_DVector *offset, bool first, int flags)
+                 ASS_DVector *offset, bool first, int flags,
+                 double *c0_out, int32_t *qr0_out)
 {
     ASS_Renderer *render_priv = state->renderer;
 
@@ -1621,7 +1653,7 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
 
     BitmapHashKey key;
     key.outline = info->outline;
-    if (!quantize_transform(m, pos, offset, first, &key))
+    if (!quantize_transform(m, pos, offset, first, &key, c0_out, qr0_out))
         return;
 
     info->bm = ass_cache_get(render_priv->cache.bitmap_cache, &key, state);
@@ -1745,7 +1777,7 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
 
     key.outline = ass_cache_get(render_priv->cache.outline_cache, &ol_key, render_priv);
     if (!key.outline || !key.outline->valid ||
-            !quantize_transform(m, pos_o, offset, false, &key))
+            !quantize_transform(m, pos_o, offset, false, &key, NULL, NULL))
         return;
 
     info->bm_o = ass_cache_get(render_priv->cache.bitmap_cache, &key, state);
@@ -2033,65 +2065,77 @@ static void
 wrap_lines_rebalance(RenderContext *state, double max_text_width, char *unibrks)
 {
     TextInfo *text_info = &state->text_info;
-    int exit = 0;
+    if (state->wrap_style == 1 || text_info->n_lines <= 1) {
+        assert(text_info->n_lines >= 1);
+        return;
+    }
+
+    int n = text_info->n_lines;
+    int stack_starts[128];
+    int *starts = (n + 1 <= 128) ? stack_starts
+                  : malloc((size_t) (n + 1) * sizeof(int));
+    if (!starts)
+        return;
+
+    int k = 0;
+    starts[k++] = 0;
+    for (int i = 1; i < text_info->length && k < n; ++i) {
+        if (text_info->glyphs[i].linebreak)
+            starts[k++] = i;
+    }
+    starts[k] = text_info->length;
+    int n_breaks = k;
 
 #define DIFF(x,y) (((x) < (y)) ? (y - x) : (x - y))
-    while (!exit && state->wrap_style != 1) {
+    GlyphInfo *glyphs = text_info->glyphs;
+    int exit = 0;
+    while (!exit) {
         exit = 1;
-        GlyphInfo  *s1, *s2, *s3;
-        s3 = text_info->glyphs;
-        s1 = s2 = 0;
-        for (int i = 0; i <= text_info->length; ++i) {
-            GlyphInfo *cur = text_info->glyphs + i;
-            if ((i == text_info->length) || cur->linebreak) {
-                s1 = s2;
-                s2 = s3;
-                // WARNING: this may point one past the end and thus
-                // must ONLY be used for pointer comparison; never dereferenced!
-                s3 = cur;
-                if (s1 && (s2->linebreak == 1)) {       // have at least 2 lines, and linebreak is 'soft'
-                    double l1, l2, l1_new, l2_new;
+        for (int b = 1; b < n_breaks; ++b) {
+            GlyphInfo *s1 = glyphs + starts[b - 1];
+            GlyphInfo *s2 = glyphs + starts[b];
+            GlyphInfo *s3 = glyphs + starts[b + 1];
+            if (s2->linebreak == 1) {       // have at least 2 lines, and linebreak is 'soft'
+                double l1, l2, l1_new, l2_new;
 
-                    // Find last word of line and trim surrounding whitespace before measuring
-                    // (whitespace ' ' will also get trimmed in rendering)
-                    GlyphInfo *w = rewind_trailing_spaces(s1, s2);
-                    GlyphInfo *e1_old = w;
-                    while ((w > s1) && (!ALLOWBREAK(w->symbol, w - text_info->glyphs))) {
-                        --w;
-                    }
-                    GlyphInfo *e1 = w;
-                    while ((e1 > s1) && (e1->symbol == ' ')) {
-                        --e1;
-                    }
-                    if (w->symbol == ' ')
-                        ++w;
-                    if (w == s1)
-                        continue; // Merging linebreaks is never beneficial
+                // Find last word of line and trim surrounding whitespace before measuring
+                // (whitespace ' ' will also get trimmed in rendering)
+                GlyphInfo *w = rewind_trailing_spaces(s1, s2);
+                GlyphInfo *e1_old = w;
+                while ((w > s1) && (!ALLOWBREAK(w->symbol, w - glyphs))) {
+                    --w;
+                }
+                GlyphInfo *e1 = w;
+                while ((e1 > s1) && (e1->symbol == ' ')) {
+                    --e1;
+                }
+                if (w->symbol == ' ')
+                    ++w;
+                if (w == s1)
+                    continue; // Merging linebreaks is never beneficial
 
-                    GlyphInfo *e2 = rewind_trailing_spaces(s2, s3);
+                GlyphInfo *e2 = rewind_trailing_spaces(s2, s3);
 
-                    l1 = d6_to_double(e1_old->bbox.x_max) + d6_to_double(e1_old->pos.x) -
+                l1 = d6_to_double(e1_old->bbox.x_max) + d6_to_double(e1_old->pos.x) -
+                     d6_to_double(s1->bbox.x_min) - d6_to_double(s1->pos.x);
+                l2 = d6_to_double(e2->bbox.x_max) + d6_to_double(e2->pos.x) -
+                     d6_to_double(s2->bbox.x_min) - d6_to_double(s2->pos.x);
+                l1_new = d6_to_double(e1->bbox.x_max) + d6_to_double(e1->pos.x) -
                          d6_to_double(s1->bbox.x_min) - d6_to_double(s1->pos.x);
-                    l2 = d6_to_double(e2->bbox.x_max) + d6_to_double(e2->pos.x) -
-                         d6_to_double(s2->bbox.x_min) - d6_to_double(s2->pos.x);
-                    l1_new = d6_to_double(e1->bbox.x_max) + d6_to_double(e1->pos.x) -
-                             d6_to_double(s1->bbox.x_min) - d6_to_double(s1->pos.x);
-                    l2_new = d6_to_double(e2->bbox.x_max) + d6_to_double(e2->pos.x) -
-                             d6_to_double(w->bbox.x_min) - d6_to_double(w->pos.x);
+                l2_new = d6_to_double(e2->bbox.x_max) + d6_to_double(e2->pos.x) -
+                         d6_to_double(w->bbox.x_min) - d6_to_double(w->pos.x);
 
-                    if (DIFF(l1_new, l2_new) < DIFF(l1, l2)) {
-                        w->linebreak = 1;
-                        s2->linebreak = 0;
-                        s2 = w;
-                        exit = 0;
-                    }
+                if (DIFF(l1_new, l2_new) < DIFF(l1, l2)) {
+                    w->linebreak = 1;
+                    s2->linebreak = 0;
+                    starts[b] = (int) (w - glyphs);
+                    exit = 0;
                 }
             }
-            if (i == text_info->length)
-                break;
         }
-
     }
+    if (starts != stack_starts)
+        free(starts);
     assert(text_info->n_lines >= 1);
 #undef DIFF
 }
@@ -2223,7 +2267,7 @@ static void split_style_runs(RenderContext *state)
         GlyphInfo *info = text_info->glyphs + i;
         GlyphInfo *last = text_info->glyphs + (i - 1);
         Effect effect_type = info->effect_type;
-        info->starts_new_run =
+        bool non_color_split =
             info->effect_timing ||  // but ignore effect_skip_timing
             (effect_type != EF_NONE && effect_type != last_effect_type) ||
             info->drawing_text.str ||
@@ -2231,10 +2275,6 @@ static void split_style_runs(RenderContext *state)
             !ass_string_equal(last->font->desc.family, info->font->desc.family) ||
             last->font->desc.vertical != info->font->desc.vertical ||
             last->font_size != info->font_size ||
-            last->c[0] != info->c[0] ||
-            last->c[1] != info->c[1] ||
-            last->c[2] != info->c[2] ||
-            last->c[3] != info->c[3] ||
             last->be != info->be ||
             last->blur != info->blur ||
             last->shadow_x != info->shadow_x ||
@@ -2253,6 +2293,13 @@ static void split_style_runs(RenderContext *state)
             last->italic != info->italic ||
             last->bold != info->bold ||
             ((last->flags ^ info->flags) & ~DECO_ROTATE);
+        bool color_split =
+            last->c[0] != info->c[0] ||
+            last->c[1] != info->c[1] ||
+            last->c[2] != info->c[2] ||
+            last->c[3] != info->c[3];
+        info->starts_new_run = non_color_split || color_split;
+        info->color_only_split = !non_color_split && color_split;
         if (effect_type != EF_NONE)
             last_effect_type = effect_type;
     }
@@ -2367,6 +2414,38 @@ static bool parse_events(RenderContext *state, ASS_Event *event)
         info->fax = state->fax;
         info->fay = state->fay;
         info->fade = state->fade;
+        if (state->event_cache_kind == EVENT_CACHE_COLOR_T) {
+            info->color_ops_count = state->n_color_ops;
+            if (state->n_color_ops > 0) {
+                if (!state->color_ops_dirty) {
+                    info->color_ops_start = state->last_color_ops_start;
+                } else {
+                    int need = state->event_color_ops_len + state->n_color_ops;
+                    if (need > state->event_color_ops_cap) {
+                        int ncap = FFMAX(64, state->event_color_ops_cap * 2);
+                        while (ncap < need)
+                            ncap *= 2;
+                        ColorAnimOp *tmp = ass_realloc_array(
+                            state->event_color_ops, ncap, sizeof(*tmp));
+                        if (tmp) {
+                            state->event_color_ops = tmp;
+                            state->event_color_ops_cap = ncap;
+                        } else {
+                            state->event_cache_kind = EVENT_CACHE_NONE;
+                        }
+                    }
+                    if (state->event_cache_kind == EVENT_CACHE_COLOR_T) {
+                        state->last_color_ops_start = state->event_color_ops_len;
+                        info->color_ops_start = state->event_color_ops_len;
+                        memcpy(state->event_color_ops + state->event_color_ops_len,
+                               state->color_ops,
+                               (size_t) state->n_color_ops * sizeof(ColorAnimOp));
+                        state->event_color_ops_len += state->n_color_ops;
+                        state->color_ops_dirty = false;
+                    }
+                }
+            }
+        }
 
         info->hspacing_scaled = 0;
         info->scale_fix = 1;
@@ -2687,12 +2766,13 @@ static void render_and_combine_glyphs(RenderContext *state,
             continue;
 
         for (; info; info = info->next) {
+            bool has_nonzero_shadow = (info->shadow_x != 0.0 || info->shadow_y != 0.0);
             int flags = 0;
             if (info->border_style == 3)
                 flags |= FILTER_BORDER_STYLE_3;
             if (info->border_x || info->border_y)
                 flags |= FILTER_NONZERO_BORDER;
-            if (info->shadow_x || info->shadow_y)
+            if (has_nonzero_shadow)
                 flags |= FILTER_NONZERO_SHADOW;
             if (flags & FILTER_NONZERO_SHADOW &&
                 (info->effect_type == EF_KARAOKE_KF ||
@@ -2723,23 +2803,48 @@ static void render_and_combine_glyphs(RenderContext *state,
 
                 memcpy(&current_info->c, &info->c, sizeof(info->c));
                 memcpy(&current_info->base_c, &info->c, sizeof(info->c));
+                if (info->k_swapped) {
+                    uint32_t tmp_c = current_info->base_c[0];
+                    current_info->base_c[0] = current_info->base_c[1];
+                    current_info->base_c[1] = tmp_c;
+                }
                 for (int i = 0; i < 4; i++)
                     ass_apply_fade(&current_info->c[i], info->fade);
 
                 current_info->effect_type = info->effect_type;
                 current_info->effect_timing = info->effect_timing;
                 current_info->leftmost_x = OUTLINE_MAX;
+                current_info->k_tm_start = info->k_tm_start;
+                current_info->k_tm_end = info->k_tm_end;
+                current_info->k_x_start = info->k_x_start;
+                current_info->k_x_end = info->k_x_end;
+                current_info->k_origin_pos_x = info->k_origin_pos_x;
+                current_info->k_rtl_fill = info->k_rtl_fill;
+                current_info->k_has_timing = info->k_has_timing;
+                current_info->color_ops_start = info->color_ops_start;
+                current_info->color_ops_count = info->color_ops_count;
+                current_info->anim_merged_mismatch = false;
+                current_info->has_nonzero_shadow = has_nonzero_shadow;
+                current_info->color_only_split = info->color_only_split;
+                current_info->has_anchor = false;
 
                 FilterDesc *filter = &current_info->filter;
                 filter->flags = flags;
                 filter->be = info->be;
 
                 int32_t shadow_mask_x, shadow_mask_y;
-                double blur_radius_scale = 2 / sqrt(log(256));
-                double blur_scale_x = state->blur_scale_x * blur_radius_scale;
-                double blur_scale_y = state->blur_scale_y * blur_radius_scale;
-                filter->blur_x = quantize_blur(info->blur * blur_scale_x, &shadow_mask_x);
-                filter->blur_y = quantize_blur(info->blur * blur_scale_y, &shadow_mask_y);
+                if (info->blur == 0.0) {
+                    filter->blur_x = 0;
+                    filter->blur_y = 0;
+                    shadow_mask_x = 7;
+                    shadow_mask_y = 7;
+                } else {
+                    static const double blur_radius_scale = 0.8493218002880191; // 2 / sqrt(log(256))
+                    double blur_scale_x = state->blur_scale_x * blur_radius_scale;
+                    double blur_scale_y = state->blur_scale_y * blur_radius_scale;
+                    filter->blur_x = quantize_blur(info->blur * blur_scale_x, &shadow_mask_x);
+                    filter->blur_y = quantize_blur(info->blur * blur_scale_y, &shadow_mask_y);
+                }
                 if (flags & FILTER_NONZERO_SHADOW) {
                     int32_t x = double_to_d6(info->shadow_x * state->border_scale_x);
                     int32_t y = double_to_d6(info->shadow_y * state->border_scale_y);
@@ -2758,15 +2863,32 @@ static void render_and_combine_glyphs(RenderContext *state,
                 new_run = false;
             }
             assert(current_info);
+            if (state->event_cache_kind == EVENT_CACHE_COLOR_T &&
+                (info->color_ops_start != current_info->color_ops_start ||
+                 info->color_ops_count != current_info->color_ops_count))
+                current_info->anim_merged_mismatch = true;
 
             ASS_Vector pos, pos_o;
+            double c0_tmp[2] = {0, 0};
+            int32_t qr0_tmp[2] = {0, 0};
+            bool is_first_bm = !current_info->bitmap_count;
             info->pos.x = double_to_d6(device_x + d6_to_double(info->pos.x) * render_priv->par_scale_x);
             info->pos.y = double_to_d6(device_y) + (uint32_t) info->pos.y;
             get_bitmap_glyph(state, info, &current_info->leftmost_x, &pos, &pos_o,
-                             &offset, !current_info->bitmap_count, flags);
+                             &offset, is_first_bm, flags,
+                             is_first_bm ? c0_tmp : NULL,
+                             is_first_bm ? qr0_tmp : NULL);
 
             if (!info->bm && !info->bm_o)
                 continue;
+
+            if (is_first_bm) {
+                current_info->c0_x = c0_tmp[0];
+                current_info->c0_y = c0_tmp[1];
+                current_info->qr0_x = qr0_tmp[0];
+                current_info->qr0_y = qr0_tmp[1];
+                current_info->has_anchor = true;
+            }
 
             if (nb_refs >= text_info->max_bitmap_refs) {
                 size_t new_size = 2 * text_info->max_bitmap_refs;
@@ -3093,7 +3215,9 @@ static void add_background(RenderContext *state, EventImages *event_images)
     }
 }
 
-#define EVENT_CACHE_MAX_IMGS 64
+#define EVENT_CACHE_MAX_IMGS 256
+#define EVENT_CACHE_MAX_RUNS 256
+#define TRANSLATE_MAX_PHASES 8
 
 typedef struct {
     CompositeHashValue *source;
@@ -3104,6 +3228,55 @@ typedef struct {
     unsigned type;
 } CachedEventImg;
 
+typedef struct {
+    CompositeHashValue *image;
+    int x, y;
+    uint32_t base_c[4];
+    Effect effect_type;
+    int32_t effect_timing_static;
+    long long k_tm_start, k_tm_end;
+    int32_t k_x_start, k_x_end;
+    int32_t k_origin_pos_x;
+    int32_t leftmost_x;
+    bool k_rtl_fill;
+    bool k_has_timing;
+    // Color \t replay
+    int filter_flags;
+    bool has_nonzero_shadow;
+    bool color_only_split;
+    int color_ops_start;
+    int color_ops_count;
+    // Translate subpixel anchor
+    double c0_x, c0_y;
+    int32_t qr0_x, qr0_y;
+    bool has_anchor;
+} CachedEventRun;
+
+typedef struct {
+    double dx_scr, dy_scr;
+    int32_t d6_x, d6_y;
+    bool x_d6_safe;
+    uint64_t last_frame;
+    int n_runs;
+    CachedEventRun *runs;
+} TranslatePhase;
+
+typedef struct {
+    uint8_t translate_flags; // 1=move, 2=hscroll, 4=vscroll
+    uint8_t scroll_dir;
+    uint8_t explicit_flag;
+    double move_x1, move_y1, move_x2, move_y2;
+    int32_t move_t1, move_t2;
+    double scroll_delay_x, scroll_delay_y;
+    int scroll_y0, scroll_y1;
+    double cached_dev_x, cached_dev_y;
+    double base_x, base_y;
+    double bbox_w, bbox_y_min, bbox_y_max;
+    double top_offset, left_offset;
+    int n_phases;
+    TranslatePhase phases[TRANSLATE_MAX_PHASES];
+} TranslateCacheData;
+
 typedef struct event_render_cache_entry {
     uint64_t key_hash;
     uint64_t style_fp;
@@ -3111,6 +3284,7 @@ typedef struct event_render_cache_entry {
     uint64_t text_head;
     uint64_t text_tail;
     uint64_t effect_hash;
+    uint64_t last_frame;
     size_t text_len;
     size_t effect_len;
     long long start;
@@ -3119,11 +3293,22 @@ typedef struct event_render_cache_entry {
     int top, height, left, width;
     int detect_collisions, shift_direction;
     uint8_t kind;
+    uint8_t has_fade;
     uint8_t cached_fade_zero;
     int32_t fade_a1, fade_a2, fade_a3;
     int32_t fade_t1, fade_t2, fade_t3, fade_t4;
     int n_imgs;
     CachedEventImg *imgs;
+    // Run-level cache (karaoke / color \t / translate)
+    int clip_x0, clip_y0, clip_x1, clip_y1, clip_mode, border_style;
+    int n_runs;
+    CachedEventRun *runs;
+    uint32_t color_init_c[4];
+    int n_color_ops;
+    ColorAnimOp *color_ops;
+    long long valid_t_min;
+    long long valid_t_max;
+    TranslateCacheData *translate;
 } EventRenderCacheEntry;
 
 typedef struct {
@@ -3160,6 +3345,15 @@ static inline uint64_t ec_hash_cstr(uint64_t h, const char *s)
     return ec_mix64(h, wyhash(s, len, len ^ 0x517cc1b727220a95ULL, _wyp));
 }
 
+static void translate_phase_release(TranslatePhase *ph)
+{
+    for (int i = 0; i < ph->n_runs; i++)
+        ass_cache_dec_ref(ph->runs[i].image);
+    free(ph->runs);
+    ph->runs = NULL;
+    ph->n_runs = 0;
+}
+
 static void event_cache_entry_release(EventRenderCacheEntry *e)
 {
     if (!e->kind)
@@ -3169,6 +3363,20 @@ static void event_cache_entry_release(EventRenderCacheEntry *e)
     free(e->imgs);
     e->imgs = NULL;
     e->n_imgs = 0;
+    for (int i = 0; i < e->n_runs; i++)
+        ass_cache_dec_ref(e->runs[i].image);
+    free(e->runs);
+    e->runs = NULL;
+    e->n_runs = 0;
+    free(e->color_ops);
+    e->color_ops = NULL;
+    e->n_color_ops = 0;
+    if (e->translate) {
+        for (int p = 0; p < e->translate->n_phases; p++)
+            translate_phase_release(&e->translate->phases[p]);
+        free(e->translate);
+        e->translate = NULL;
+    }
     e->kind = EVENT_CACHE_NONE;
 }
 
@@ -3178,6 +3386,72 @@ void ass_event_cache_clear(ASS_Renderer *priv)
         return;
     for (int i = 0; i < EVENT_RENDER_CACHE_SIZE; i++)
         event_cache_entry_release(&priv->event_cache[i]);
+}
+
+static void ass_event_cache_prune_stale(ASS_Renderer *priv)
+{
+    if (!priv || !priv->event_cache || priv->frame_seq <= 1)
+        return;
+    uint64_t stale_cutoff = priv->frame_seq - 1;
+    bool has_translate = false;
+    // Pass 1: evict entries not touched in the previous or current frame
+    for (int i = 0; i < EVENT_RENDER_CACHE_SIZE; i++) {
+        EventRenderCacheEntry *e = &priv->event_cache[i];
+        if (e->kind == EVENT_CACHE_NONE)
+            continue;
+        if (e->last_frame < stale_cutoff)
+            event_cache_entry_release(e);
+        else if (e->kind == EVENT_CACHE_TRANSLATE && e->translate &&
+                 e->translate->n_phases > 1)
+            has_translate = true;
+    }
+    ass_cache_cut(priv->cache.composite_cache, priv->cache.composite_max_size);
+
+    // Pass 2: if still over limit, progressively evict oldest stale translate phases
+    // and stop immediately once composite_cache drops below composite_max_size.
+    while (has_translate &&
+           ass_cache_size(priv->cache.composite_cache) > priv->cache.composite_max_size) {
+        uint64_t oldest = UINT64_MAX;
+        for (int i = 0; i < EVENT_RENDER_CACHE_SIZE; i++) {
+            EventRenderCacheEntry *e = &priv->event_cache[i];
+            if (e->kind != EVENT_CACHE_TRANSLATE || !e->translate)
+                continue;
+            TranslateCacheData *tr = e->translate;
+            for (int p = 0; p < tr->n_phases; p++) {
+                if (tr->phases[p].last_frame < stale_cutoff &&
+                    tr->phases[p].last_frame < oldest)
+                    oldest = tr->phases[p].last_frame;
+            }
+        }
+        if (oldest == UINT64_MAX)
+            break;
+        for (int i = 0; i < EVENT_RENDER_CACHE_SIZE; i++) {
+            EventRenderCacheEntry *e = &priv->event_cache[i];
+            if (e->kind != EVENT_CACHE_TRANSLATE || !e->translate)
+                continue;
+            TranslateCacheData *tr = e->translate;
+            bool evicted = false;
+            int dst_p = 0;
+            for (int p = 0; p < tr->n_phases; p++) {
+                if (tr->phases[p].last_frame <= oldest) {
+                    translate_phase_release(&tr->phases[p]);
+                    evicted = true;
+                } else {
+                    if (dst_p != p)
+                        tr->phases[dst_p] = tr->phases[p];
+                    dst_p++;
+                }
+            }
+            tr->n_phases = dst_p;
+            if (evicted) {
+                ass_cache_cut(priv->cache.composite_cache,
+                              priv->cache.composite_max_size);
+                if (ass_cache_size(priv->cache.composite_cache) <=
+                    priv->cache.composite_max_size)
+                    return;
+            }
+        }
+    }
 }
 
 static uint64_t compute_frame_state_hash(ASS_Renderer *priv, ASS_Track *track)
@@ -3346,10 +3620,10 @@ static bool event_cache_replay(ASS_Renderer *priv, ASS_Event *event,
     if (!e)
         return false;
 
+    long long tm_current = priv->time - event->Start;
     int fade = 0;
-    bool is_fad = (e->kind == EVENT_CACHE_FAD_ONLY);
-    if (is_fad) {
-        fade = ass_interpolate_alpha(priv->time - event->Start,
+    if (e->has_fade) {
+        fade = ass_interpolate_alpha(tm_current,
                                      e->fade_t1, e->fade_t2,
                                      e->fade_t3, e->fade_t4,
                                      e->fade_a1, e->fade_a2, e->fade_a3);
@@ -3357,8 +3631,372 @@ static bool event_cache_replay(ASS_Renderer *priv, ASS_Event *event,
             return false;
     }
 
+    if (e->kind == EVENT_CACHE_TRANSLATE) {
+        TranslateCacheData *tr = e->translate;
+        if (!tr || tr->n_phases == 0)
+            return false;
+
+        double new_dev_x = tr->cached_dev_x;
+        double new_dev_y = tr->cached_dev_y;
+        if (tr->translate_flags & 1) {
+            int32_t t1 = tr->move_t1, t2 = tr->move_t2;
+            int32_t delta_t = (uint32_t) t2 - t1;
+            int32_t t = (int32_t) tm_current;
+            double mk;
+            if (t <= t1)
+                mk = 0.0;
+            else if (t >= t2)
+                mk = 1.0;
+            else
+                mk = ((double) (int32_t) ((uint32_t) t - t1)) / delta_t;
+            double mx = mk * (tr->move_x2 - tr->move_x1) + tr->move_x1;
+            double my = mk * (tr->move_y2 - tr->move_y1) + tr->move_y1;
+            new_dev_x = x2scr_pos(priv, mx) - tr->base_x;
+            new_dev_y = y2scr_pos(priv, my) - tr->base_y;
+        }
+        if (tr->translate_flags & 2) {
+            double shift = tm_current / tr->scroll_delay_x;
+            if (tr->scroll_dir == SCROLL_RL)
+                new_dev_x = x2scr_pos(priv, priv->track->PlayResX - shift);
+            else if (tr->scroll_dir == SCROLL_LR)
+                new_dev_x = x2scr_pos(priv, shift) - tr->bbox_w;
+        }
+        if (tr->translate_flags & 4) {
+            double shift = tm_current / tr->scroll_delay_y;
+            double sy_pos = (tr->scroll_dir == SCROLL_TB)
+                ? (tr->scroll_y0 + shift) : (tr->scroll_y1 - shift);
+            double scr_y = (tr->explicit_flag || !priv->settings.use_margins)
+                ? y2scr_pos(priv, sy_pos)
+                : sy_pos * priv->fit_height / priv->track->PlayResY +
+                  (priv->height - priv->fit_height) * 0.5;
+            new_dev_y = scr_y - ((tr->scroll_dir == SCROLL_TB)
+                ? tr->bbox_y_max : tr->bbox_y_min);
+        }
+
+        int left_margin = priv->settings.left_margin;
+        double new_dx_scr = (new_dev_x - left_margin) * priv->par_scale_x + left_margin;
+        double new_dy_scr = new_dev_y;
+        int32_t new_d6_x = double_to_d6(new_dx_scr);
+        int32_t new_d6_y = double_to_d6(new_dy_scr);
+        double x64 = new_dx_scr * 64.0;
+        bool x_d6_safe = fabs((x64 - floor(x64)) - 0.5) >= 1e-6;
+
+        int stack_dx[64], stack_dy[64];
+        TranslatePhase *matched = NULL;
+        int *run_dx = stack_dx, *run_dy = stack_dy;
+        int run_cap = 64;
+
+        for (int p = 0; p < tr->n_phases; p++) {
+            TranslatePhase *ph = &tr->phases[p];
+            int n_runs = ph->n_runs;
+            if (n_runs > run_cap) {
+                if (run_dx != stack_dx) {
+                    free(run_dx);
+                    free(run_dy);
+                }
+                run_dx = malloc((size_t) n_runs * sizeof(int));
+                run_dy = malloc((size_t) n_runs * sizeof(int));
+                if (!run_dx || !run_dy) {
+                    free(run_dx);
+                    free(run_dy);
+                    return false;
+                }
+                run_cap = n_runs;
+            }
+
+            if (new_dx_scr == ph->dx_scr && new_dy_scr == ph->dy_scr) {
+                for (int i = 0; i < n_runs; i++)
+                    run_dx[i] = run_dy[i] = 0;
+                matched = ph;
+                break;
+            }
+
+            double delta_dx = new_dx_scr - ph->dx_scr;
+            long int_dx = lround(delta_dx);
+            bool exact_int_x = fabs(delta_dx - (double) int_dx) < 1e-9;
+            if (!exact_int_x) {
+                if (priv->par_scale_x != 1.0 || !x_d6_safe || !ph->x_d6_safe)
+                    continue;
+            }
+            int32_t diff_x = exact_int_x
+                ? (int32_t) (int_dx * 64)
+                : (int32_t) ((uint32_t) new_d6_x - (uint32_t) ph->d6_x);
+            int32_t diff_y = (int32_t) ((uint32_t) new_d6_y - (uint32_t) ph->d6_y);
+
+            bool ok = true;
+            for (int i = 0; i < n_runs; i++) {
+                const CachedEventRun *cr = &ph->runs[i];
+                if (!cr->has_anchor) {
+                    run_dx[i] = 0;
+                    run_dy[i] = 0;
+                    continue;
+                }
+                int dx_r, dy_r;
+                if (((unsigned) diff_x & 63u) == 0) {
+                    dx_r = diff_x / 64;
+                } else {
+                    double cx = cr->c0_x + diff_x * 0.125;
+                    if (fabs((cx - floor(cx)) - 0.5) < 1e-6) {
+                        ok = false;
+                        break;
+                    }
+                    int32_t nqr_x = ass_lrint(cx);
+                    if (((unsigned) nqr_x & 7u) != ((unsigned) cr->qr0_x & 7u)) {
+                        ok = false;
+                        break;
+                    }
+                    dx_r = (nqr_x - cr->qr0_x) / 8;
+                }
+                if (((unsigned) diff_y & 63u) == 0) {
+                    dy_r = diff_y / 64;
+                } else {
+                    double cy = cr->c0_y + diff_y * 0.125;
+                    if (fabs((cy - floor(cy)) - 0.5) < 1e-6) {
+                        ok = false;
+                        break;
+                    }
+                    int32_t nqr_y = ass_lrint(cy);
+                    if (((unsigned) nqr_y & 7u) != ((unsigned) cr->qr0_y & 7u)) {
+                        ok = false;
+                        break;
+                    }
+                    dy_r = (nqr_y - cr->qr0_y) / 8;
+                }
+                run_dx[i] = dx_r;
+                run_dy[i] = dy_r;
+            }
+            if (ok) {
+                matched = ph;
+                break;
+            }
+        }
+
+        if (!matched) {
+            if (run_dx != stack_dx) {
+                free(run_dx);
+                free(run_dy);
+            }
+            return false;
+        }
+
+        int n_runs = matched->n_runs;
+        CombinedBitmapInfo stack_runs[64];
+        CombinedBitmapInfo *runs = n_runs <= 64 ? stack_runs :
+            malloc((size_t) n_runs * sizeof(CombinedBitmapInfo));
+        if (!runs && n_runs > 0) {
+            if (run_dx != stack_dx) {
+                free(run_dx);
+                free(run_dy);
+            }
+            return false;
+        }
+
+        for (int i = 0; i < n_runs; i++) {
+            const CachedEventRun *cr = &matched->runs[i];
+            CombinedBitmapInfo *dst = &runs[i];
+            dst->image = cr->image;
+            dst->x = cr->x + run_dx[i];
+            dst->y = cr->y + run_dy[i];
+            dst->effect_type = EF_NONE;
+            dst->effect_timing = 0;
+            memcpy(dst->base_c, cr->base_c, sizeof(dst->base_c));
+            memcpy(dst->c, cr->base_c, sizeof(dst->c));
+            if (e->has_fade) {
+                for (int c = 0; c < 4; c++)
+                    ass_apply_fade(&dst->c[c], fade);
+            }
+        }
+        if (run_dx != stack_dx) {
+            free(run_dx);
+            free(run_dy);
+        }
+
+        ImageContext ctx = {
+            .renderer = priv,
+            .bitmaps = runs,
+            .n_bitmaps = (unsigned) n_runs,
+            .clip_x0 = e->clip_x0,
+            .clip_y0 = e->clip_y0,
+            .clip_x1 = e->clip_x1,
+            .clip_y1 = e->clip_y1,
+            .clip_mode = e->clip_mode,
+            .clip_drawing_mode = 0,
+            .border_style = e->border_style,
+            .mask = NULL,
+        };
+        event_images->imgs = render_text(&ctx);
+        if (runs != stack_runs)
+            free(runs);
+        matched->last_frame = priv->frame_seq;
+        e->last_frame = priv->frame_seq;
+        event_images->top = (int) (new_dev_y + tr->top_offset);
+        event_images->height = e->height;
+        event_images->left = (int) (new_dev_x * priv->par_scale_x + tr->left_offset);
+        event_images->width = e->width;
+        event_images->detect_collisions = e->detect_collisions;
+        event_images->shift_direction = e->shift_direction;
+        event_images->event = event;
+        return true;
+    }
+
+    if (e->kind == EVENT_CACHE_KARAOKE || e->kind == EVENT_CACHE_COLOR_T) {
+        if (e->kind == EVENT_CACHE_COLOR_T &&
+            (tm_current < e->valid_t_min || tm_current >= e->valid_t_max))
+            return false;
+
+        int n_runs = e->n_runs;
+        CombinedBitmapInfo stack_runs[64];
+        CombinedBitmapInfo *runs = n_runs <= 64 ? stack_runs :
+            malloc((size_t) n_runs * sizeof(CombinedBitmapInfo));
+        if (!runs && n_runs > 0)
+            return false;
+
+        for (int i = 0; i < n_runs; i++) {
+            const CachedEventRun *cr = &e->runs[i];
+            CombinedBitmapInfo *dst = &runs[i];
+            dst->image = cr->image;
+            dst->x = cr->x;
+            dst->y = cr->y;
+            dst->effect_type = cr->effect_type;
+            dst->effect_timing = cr->effect_timing_static;
+
+            if (e->kind == EVENT_CACHE_KARAOKE) {
+                memcpy(dst->base_c, cr->base_c, sizeof(dst->base_c));
+                if (cr->k_has_timing) {
+                    int x;
+                    if (tm_current < cr->k_tm_start) {
+                        x = -100000000;
+                    } else if (tm_current >= cr->k_tm_end) {
+                        x = 100000000;
+                    } else {
+                        double dt = (double) (tm_current - cr->k_tm_start) /
+                                    (cr->k_tm_end - cr->k_tm_start);
+                        if (cr->k_rtl_fill) {
+                            dt = 1.0 - dt;
+                            uint32_t tmp = dst->base_c[0];
+                            dst->base_c[0] = dst->base_c[1];
+                            dst->base_c[1] = tmp;
+                        }
+                        x = cr->k_x_start +
+                            (uint32_t) ass_lrint(((double) cr->k_x_end - cr->k_x_start) * dt);
+                    }
+                    int32_t et = x - (uint32_t) cr->k_origin_pos_x;
+                    if (cr->effect_type == EF_KARAOKE_KF)
+                        dst->effect_timing = lround(d6_to_double(cr->leftmost_x) +
+                            d6_to_double(et) * priv->par_scale_x);
+                    else
+                        dst->effect_timing = et;
+                }
+            } else {
+                // EVENT_CACHE_COLOR_T: replay color/alpha ops
+                if (cr->color_ops_count == 0) {
+                    memcpy(dst->base_c, cr->base_c, sizeof(dst->base_c));
+                } else {
+                    memcpy(dst->base_c, e->color_init_c, sizeof(dst->base_c));
+                    const ColorAnimOp *ops = e->color_ops + cr->color_ops_start;
+                    int32_t t = (int32_t) tm_current;
+                    for (int o = 0; o < cr->color_ops_count; o++) {
+                        const ColorAnimOp *op = &ops[o];
+                        if (op->op >= 3) {
+                            if (op->op == 3)
+                                ass_change_color(&dst->base_c[op->channel], op->val, 1.0);
+                            else if (op->op == 4)
+                                ass_change_alpha(&dst->base_c[op->channel], (int32_t) op->val, 1.0);
+                            else
+                                for (int c = 0; c < 4; c++)
+                                    ass_change_alpha(&dst->base_c[c], (int32_t) op->val, 1.0);
+                        } else {
+                            int32_t t1 = op->t1, t2 = op->t2;
+                            int32_t delta_t = (uint32_t) t2 - t1;
+                            double pwr;
+                            if (t < t1)
+                                pwr = 0.0;
+                            else if (t >= t2)
+                                pwr = 1.0;
+                            else
+                                pwr = pow((double) (int32_t) ((uint32_t) t - t1) / delta_t, op->accel);
+                            if (op->op == 0)
+                                ass_change_color(&dst->base_c[op->channel], op->val, pwr);
+                            else if (op->op == 1)
+                                ass_change_alpha(&dst->base_c[op->channel], (int32_t) op->val, pwr);
+                            else
+                                for (int c = 0; c < 4; c++)
+                                    ass_change_alpha(&dst->base_c[c], (int32_t) op->val, pwr);
+                        }
+                    }
+                    // Verify exact composite filter flags match cached run
+                    int orig_f = cr->filter_flags;
+                    int want_f = 0;
+                    if (orig_f & FILTER_BORDER_STYLE_3)
+                        want_f |= FILTER_BORDER_STYLE_3;
+                    if (orig_f & FILTER_NONZERO_BORDER)
+                        want_f |= FILTER_NONZERO_BORDER;
+                    if (cr->has_nonzero_shadow)
+                        want_f |= FILTER_NONZERO_SHADOW;
+                    if ((want_f & FILTER_NONZERO_SHADOW) &&
+                        (_a(dst->base_c[0]) != 0xFF ||
+                         (want_f & FILTER_BORDER_STYLE_3)))
+                        want_f |= FILTER_FILL_IN_SHADOW;
+                    if (!(want_f & FILTER_NONZERO_BORDER) &&
+                        !(want_f & FILTER_FILL_IN_SHADOW))
+                        want_f &= ~FILTER_NONZERO_SHADOW;
+                    if (((want_f & FILTER_NONZERO_BORDER) &&
+                         _a(dst->base_c[0]) == 0 &&
+                         _a(dst->base_c[1]) == 0 &&
+                         fade == 0) ||
+                        (want_f & FILTER_BORDER_STYLE_3))
+                        want_f |= FILTER_FILL_IN_BORDER;
+                    if (want_f != orig_f) {
+                        if (runs != stack_runs)
+                            free(runs);
+                        return false;
+                    }
+                }
+                if (i > 0 && cr->color_only_split &&
+                    memcmp(dst->base_c, runs[i - 1].base_c, sizeof(dst->base_c)) == 0) {
+                    if (runs != stack_runs)
+                        free(runs);
+                    return false;
+                }
+            }
+
+            memcpy(dst->c, dst->base_c, sizeof(dst->c));
+            if (e->has_fade) {
+                for (int c = 0; c < 4; c++)
+                    ass_apply_fade(&dst->c[c], fade);
+            }
+        }
+
+        ImageContext ctx = {
+            .renderer = priv,
+            .bitmaps = runs,
+            .n_bitmaps = (unsigned) n_runs,
+            .clip_x0 = e->clip_x0,
+            .clip_y0 = e->clip_y0,
+            .clip_x1 = e->clip_x1,
+            .clip_y1 = e->clip_y1,
+            .clip_mode = e->clip_mode,
+            .clip_drawing_mode = 0,
+            .border_style = e->border_style,
+            .mask = NULL,
+        };
+        event_images->imgs = render_text(&ctx);
+        if (runs != stack_runs)
+            free(runs);
+        e->last_frame = priv->frame_seq;
+        event_images->top = e->top;
+        event_images->height = e->height;
+        event_images->left = e->left;
+        event_images->width = e->width;
+        event_images->detect_collisions = e->detect_collisions;
+        event_images->shift_direction = e->shift_direction;
+        event_images->event = event;
+        return true;
+    }
+
     ASS_Image *head = NULL;
     ASS_Image **tail = &head;
+    bool is_fad = (e->kind == EVENT_CACHE_FAD_ONLY);
     for (int i = 0; i < e->n_imgs; i++) {
         const CachedEventImg *ci = &e->imgs[i];
         uint32_t clr = ci->color;
@@ -3378,6 +4016,7 @@ static bool event_cache_replay(ASS_Renderer *priv, ASS_Event *event,
         tail = &img->next;
     }
 
+    e->last_frame = priv->frame_seq;
     event_images->imgs = head;
     event_images->top = e->top;
     event_images->height = e->height;
@@ -3389,19 +4028,143 @@ static bool event_cache_replay(ASS_Renderer *priv, ASS_Event *event,
     return true;
 }
 
+static CachedEventRun *build_cached_event_runs(const RenderContext *state, int *out_n)
+{
+    int n_runs = (int) state->text_info.n_bitmaps;
+    *out_n = n_runs;
+    if (n_runs <= 0)
+        return NULL;
+    CachedEventRun *runs = malloc((size_t) n_runs * sizeof(*runs));
+    if (!runs)
+        return NULL;
+    for (int i = 0; i < n_runs; i++) {
+        const CombinedBitmapInfo *ci = &state->text_info.combined_bitmaps[i];
+        ass_cache_inc_ref(ci->image);
+        runs[i] = (CachedEventRun) {
+            .image = ci->image,
+            .x = ci->x,
+            .y = ci->y,
+            .effect_type = ci->effect_type,
+            .effect_timing_static = ci->effect_timing,
+            .k_tm_start = ci->k_tm_start,
+            .k_tm_end = ci->k_tm_end,
+            .k_x_start = ci->k_x_start,
+            .k_x_end = ci->k_x_end,
+            .k_origin_pos_x = ci->k_origin_pos_x,
+            .leftmost_x = ci->leftmost_x,
+            .k_rtl_fill = ci->k_rtl_fill,
+            .k_has_timing = ci->k_has_timing,
+            .filter_flags = ci->filter.flags,
+            .has_nonzero_shadow = ci->has_nonzero_shadow,
+            .color_only_split = ci->color_only_split,
+            .color_ops_start = ci->color_ops_start,
+            .color_ops_count = ci->color_ops_count,
+            .c0_x = ci->c0_x,
+            .c0_y = ci->c0_y,
+            .qr0_x = ci->qr0_x,
+            .qr0_y = ci->qr0_y,
+            .has_anchor = ci->has_anchor,
+        };
+        memcpy(runs[i].base_c, ci->base_c, sizeof(runs[i].base_c));
+    }
+    return runs;
+}
+
 static void event_cache_store(ASS_Renderer *priv, const EventCacheKey *k,
                               const RenderContext *state,
                               const EventImages *event_images)
 {
-    // Verify all images are backed by cache-managed composites (not custom
-    // vector-clip or BorderStyle=4 buffers) and count them.
+    bool run_mode = (state->event_cache_kind == EVENT_CACHE_KARAOKE ||
+                     state->event_cache_kind == EVENT_CACHE_COLOR_T ||
+                     state->event_cache_kind == EVENT_CACHE_TRANSLATE);
+
+    if (run_mode) {
+        if (state->clip_drawing_text.str || state->border_style == 4)
+            return;
+        if (state->text_info.n_bitmaps > EVENT_CACHE_MAX_RUNS)
+            return;
+    }
+
     int n_imgs = 0;
-    for (ASS_Image *img = event_images->imgs; img; img = img->next) {
-        ASS_ImagePriv *ip = (ASS_ImagePriv *) img;
-        if (!ip->source || ip->buffer)
-            return;
-        if (++n_imgs > EVENT_CACHE_MAX_IMGS)
-            return;
+    if (!run_mode) {
+        for (ASS_Image *img = event_images->imgs; img; img = img->next) {
+            ASS_ImagePriv *ip = (ASS_ImagePriv *) img;
+            if (!ip->source || ip->buffer)
+                return;
+            if (++n_imgs > EVENT_CACHE_MAX_IMGS)
+                return;
+        }
+    }
+
+    // For EVENT_CACHE_COLOR_T, compute valid time window if any run merged mismatched ops
+    long long valid_t_min = LLONG_MIN;
+    long long valid_t_max = LLONG_MAX;
+    if (state->event_cache_kind == EVENT_CACHE_COLOR_T) {
+        long long tm_now = priv->time - state->event->Start;
+        bool any_mismatch = false;
+        for (unsigned r = 0; r < state->text_info.n_bitmaps; r++) {
+            if (state->text_info.combined_bitmaps[r].anim_merged_mismatch) {
+                any_mismatch = true;
+                break;
+            }
+        }
+        if (any_mismatch) {
+            for (int o = 0; o < state->event_color_ops_len; o++) {
+                const ColorAnimOp *op = &state->event_color_ops[o];
+                if (op->op >= 3)
+                    continue;
+                int32_t eff_t2 = op->t2 < op->t1 ? op->t1 : op->t2;
+                if (op->t1 > tm_now) {
+                    if (op->t1 < valid_t_max)
+                        valid_t_max = op->t1;
+                } else if (eff_t2 <= tm_now) {
+                    if (eff_t2 > valid_t_min)
+                        valid_t_min = eff_t2;
+                }
+            }
+            const TextInfo *ti = &state->text_info;
+            const GlyphInfo *run_head = NULL;
+            for (int g = 0; g < ti->length; g++) {
+                const GlyphInfo *gi = &ti->glyphs[g];
+                if (gi->starts_new_run)
+                    run_head = NULL;
+                if (gi->skip)
+                    continue;
+                if (!run_head) {
+                    run_head = gi;
+                    continue;
+                }
+                if (gi->color_ops_start != run_head->color_ops_start ||
+                    gi->color_ops_count != run_head->color_ops_count) {
+                    const ColorAnimOp *ops_a = state->event_color_ops + run_head->color_ops_start;
+                    const ColorAnimOp *ops_b = state->event_color_ops + gi->color_ops_start;
+                    int na = run_head->color_ops_count;
+                    int nb = gi->color_ops_count;
+                    int common = 0;
+                    while (common < na && common < nb &&
+                           memcmp(&ops_a[common], &ops_b[common], sizeof(ColorAnimOp)) == 0)
+                        common++;
+                    bool has_static_after = false;
+                    for (int o = common; o < na; o++)
+                        if (ops_a[o].op >= 3)
+                            has_static_after = true;
+                    for (int o = common; o < nb; o++)
+                        if (ops_b[o].op >= 3)
+                            has_static_after = true;
+                    int start_o = has_static_after ? 0 : common;
+                    for (int o = start_o; o < na; o++) {
+                        if (ops_a[o].op < 3 && ops_a[o].t1 <= tm_now && tm_now < ops_a[o].t2)
+                            return;
+                    }
+                    for (int o = start_o; o < nb; o++) {
+                        if (ops_b[o].op < 3 && ops_b[o].t1 <= tm_now && tm_now < ops_b[o].t2)
+                            return;
+                    }
+                }
+            }
+            if (valid_t_min >= valid_t_max)
+                return;
+        }
     }
 
     if (!priv->event_cache) {
@@ -3411,8 +4174,142 @@ static void event_cache_store(ASS_Renderer *priv, const EventCacheKey *k,
             return;
     }
 
+    unsigned base = ((unsigned) k->key_hash & (EVENT_RENDER_CACHE_SIZE - 1)) & ~3u;
+    EventRenderCacheEntry *dst = NULL;
+    EventRenderCacheEntry *empty = NULL;
+    EventRenderCacheEntry *stale = NULL;
+    for (unsigned w = 0; w < 4; w++) {
+        EventRenderCacheEntry *cand = &priv->event_cache[base + w];
+        if (event_cache_key_matches(cand, k)) {
+            dst = cand;
+            break;
+        }
+        if (!empty && cand->kind == EVENT_CACHE_NONE)
+            empty = cand;
+        if (!stale && priv->frame_seq > 1 && cand->last_frame < priv->frame_seq - 1)
+            stale = cand;
+    }
+
+    // Fast path: append/update a subpixel phase on an existing EVENT_CACHE_TRANSLATE entry
+    if (state->event_cache_kind == EVENT_CACHE_TRANSLATE && dst &&
+        dst->kind == EVENT_CACHE_TRANSLATE && dst->translate &&
+        dst->cached_fade_zero == (state->fade == 0)) {
+        dst->last_frame = priv->frame_seq;
+        TranslateCacheData *tr = dst->translate;
+        // Avoid pinning additional subpixel phases once composite_cache nears its cap
+        // so already-cached phases stay resident without LRU thrashing.
+        size_t soft_cap = priv->cache.composite_max_size -
+                          (priv->cache.composite_max_size >> 4);
+        if (tr->n_phases >= 1 &&
+            ass_cache_size(priv->cache.composite_cache) >= soft_cap)
+            return;
+        int n_runs = 0;
+        CachedEventRun *runs = build_cached_event_runs(state, &n_runs);
+        if (n_runs > 0 && !runs)
+            return;
+        int left_margin = priv->settings.left_margin;
+        double dx_scr = (state->cached_dev_x - left_margin) * priv->par_scale_x + left_margin;
+        double dy_scr = state->cached_dev_y;
+        double x64 = dx_scr * 64.0;
+        bool x_d6_safe = fabs((x64 - floor(x64)) - 0.5) >= 1e-6;
+        int slot;
+        if (tr->n_phases < TRANSLATE_MAX_PHASES) {
+            slot = tr->n_phases++;
+        } else {
+            slot = 0;
+            for (int p = 1; p < tr->n_phases; p++) {
+                if (tr->phases[p].last_frame < tr->phases[slot].last_frame)
+                    slot = p;
+            }
+            translate_phase_release(&tr->phases[slot]);
+        }
+        tr->phases[slot] = (TranslatePhase) {
+            .dx_scr = dx_scr,
+            .dy_scr = dy_scr,
+            .d6_x = double_to_d6(dx_scr),
+            .d6_y = double_to_d6(dy_scr),
+            .x_d6_safe = x_d6_safe,
+            .last_frame = priv->frame_seq,
+            .n_runs = n_runs,
+            .runs = runs,
+        };
+        return;
+    }
+
     CachedEventImg *imgs = NULL;
-    if (n_imgs > 0) {
+    CachedEventRun *runs = NULL;
+    ColorAnimOp *color_ops = NULL;
+    TranslateCacheData *translate = NULL;
+    int n_runs = 0;
+    int n_color_ops = 0;
+
+    if (state->event_cache_kind == EVENT_CACHE_TRANSLATE) {
+        translate = calloc(1, sizeof(*translate));
+        if (!translate)
+            return;
+        int ph_n_runs = 0;
+        CachedEventRun *ph_runs = build_cached_event_runs(state, &ph_n_runs);
+        if (ph_n_runs > 0 && !ph_runs) {
+            free(translate);
+            return;
+        }
+        int left_margin = priv->settings.left_margin;
+        double dx_scr = (state->cached_dev_x - left_margin) * priv->par_scale_x + left_margin;
+        double dy_scr = state->cached_dev_y;
+        double x64 = dx_scr * 64.0;
+        translate->translate_flags = (state->has_move_tag ? 1 : 0) |
+                                     ((state->evt_type & EVENT_HSCROLL) ? 2 : 0) |
+                                     ((state->evt_type & EVENT_VSCROLL) ? 4 : 0);
+        translate->scroll_dir = (uint8_t) state->scroll_direction;
+        translate->explicit_flag = (uint8_t) (state->explicit != 0);
+        translate->move_x1 = state->move_x1;
+        translate->move_y1 = state->move_y1;
+        translate->move_x2 = state->move_x2;
+        translate->move_y2 = state->move_y2;
+        translate->move_t1 = state->move_t1;
+        translate->move_t2 = state->move_t2;
+        translate->scroll_delay_x = state->scroll_delay_x;
+        translate->scroll_delay_y = state->scroll_delay_y;
+        translate->scroll_y0 = state->scroll_y0;
+        translate->scroll_y1 = state->scroll_y1;
+        translate->cached_dev_x = state->cached_dev_x;
+        translate->cached_dev_y = state->cached_dev_y;
+        translate->base_x = state->cached_base_x;
+        translate->base_y = state->cached_base_y;
+        translate->bbox_w = state->cached_bbox_w;
+        translate->bbox_y_min = state->cached_bbox_y_min;
+        translate->bbox_y_max = state->cached_bbox_y_max;
+        translate->top_offset = state->cached_top_offset;
+        translate->left_offset = state->cached_left_offset;
+        translate->n_phases = 1;
+        translate->phases[0] = (TranslatePhase) {
+            .dx_scr = dx_scr,
+            .dy_scr = dy_scr,
+            .d6_x = double_to_d6(dx_scr),
+            .d6_y = double_to_d6(dy_scr),
+            .x_d6_safe = fabs((x64 - floor(x64)) - 0.5) >= 1e-6,
+            .last_frame = priv->frame_seq,
+            .n_runs = ph_n_runs,
+            .runs = ph_runs,
+        };
+    } else if (run_mode) {
+        runs = build_cached_event_runs(state, &n_runs);
+        if (n_runs > 0 && !runs)
+            return;
+        if (state->event_cache_kind == EVENT_CACHE_COLOR_T &&
+            state->event_color_ops_len > 0) {
+            n_color_ops = state->event_color_ops_len;
+            color_ops = malloc((size_t) n_color_ops * sizeof(*color_ops));
+            if (!color_ops) {
+                for (int i = 0; i < n_runs; i++)
+                    ass_cache_dec_ref(runs[i].image);
+                free(runs);
+                return;
+            }
+            memcpy(color_ops, state->event_color_ops,
+                   (size_t) n_color_ops * sizeof(*color_ops));
+        }
+    } else if (n_imgs > 0) {
         imgs = malloc((size_t) n_imgs * sizeof(*imgs));
         if (!imgs)
             return;
@@ -3435,20 +4332,10 @@ static void event_cache_store(ASS_Renderer *priv, const EventCacheKey *k,
         }
     }
 
-    unsigned base = ((unsigned) k->key_hash & (EVENT_RENDER_CACHE_SIZE - 1)) & ~3u;
-    EventRenderCacheEntry *dst = NULL;
-    EventRenderCacheEntry *empty = NULL;
-    for (unsigned w = 0; w < 4; w++) {
-        EventRenderCacheEntry *cand = &priv->event_cache[base + w];
-        if (event_cache_key_matches(cand, k)) {
-            dst = cand;
-            break;
-        }
-        if (!empty && cand->kind == EVENT_CACHE_NONE)
-            empty = cand;
-    }
     if (!dst)
-        dst = empty ? empty : &priv->event_cache[base + (priv->event_cache_evict++ & 3u)];
+        dst = empty ? empty :
+              stale ? stale :
+              &priv->event_cache[base + (priv->event_cache_evict++ & 3u)];
 
     event_cache_entry_release(dst);
     dst->key_hash = k->key_hash;
@@ -3457,6 +4344,7 @@ static void event_cache_store(ASS_Renderer *priv, const EventCacheKey *k,
     dst->text_head = k->text_head;
     dst->text_tail = k->text_tail;
     dst->effect_hash = k->effect_hash;
+    dst->last_frame = priv->frame_seq;
     dst->text_len = k->text_len;
     dst->effect_len = k->effect_len;
     dst->start = k->start;
@@ -3471,6 +4359,7 @@ static void event_cache_store(ASS_Renderer *priv, const EventCacheKey *k,
     dst->detect_collisions = event_images->detect_collisions;
     dst->shift_direction = event_images->shift_direction;
     dst->kind = state->event_cache_kind;
+    dst->has_fade = state->event_has_fade;
     dst->cached_fade_zero = (state->fade == 0);
     dst->fade_a1 = state->fade_a1;
     dst->fade_a2 = state->fade_a2;
@@ -3481,6 +4370,20 @@ static void event_cache_store(ASS_Renderer *priv, const EventCacheKey *k,
     dst->fade_t4 = state->fade_t4;
     dst->n_imgs = n_imgs;
     dst->imgs = imgs;
+    dst->clip_x0 = state->clip_x0;
+    dst->clip_y0 = state->clip_y0;
+    dst->clip_x1 = state->clip_x1;
+    dst->clip_y1 = state->clip_y1;
+    dst->clip_mode = state->clip_mode;
+    dst->border_style = state->border_style;
+    dst->n_runs = n_runs;
+    dst->runs = runs;
+    memcpy(dst->color_init_c, state->color_init_c, sizeof(dst->color_init_c));
+    dst->n_color_ops = n_color_ops;
+    dst->color_ops = color_ops;
+    dst->valid_t_min = valid_t_min;
+    dst->valid_t_max = valid_t_max;
+    dst->translate = translate;
 }
 
 /**
@@ -3583,10 +4486,17 @@ ass_render_event(RenderContext *state, ASS_Event *event,
 
     // handle positioned events first: an event can be both positioned and
     // scrolling, and the scrolling effect overrides the position on one axis
+    state->cached_base_x = 0;
+    state->cached_base_y = 0;
+    state->cached_bbox_w = bbox.x_max - bbox.x_min;
+    state->cached_bbox_y_min = bbox.y_min;
+    state->cached_bbox_y_max = bbox.y_max;
     if (state->evt_type & EVENT_POSITIONED) {
         double base_x = 0;
         double base_y = 0;
         get_base_point(&bbox, state->alignment, &base_x, &base_y);
+        state->cached_base_x = base_x;
+        state->cached_base_y = base_y;
         device_x =
             x2scr_pos(render_priv, state->pos_x) - base_x;
         device_y =
@@ -3735,6 +4645,30 @@ ass_render_event(RenderContext *state, ASS_Event *event,
         }
     }
 
+    state->cached_dev_x = device_x;
+    state->cached_dev_y = device_y;
+    state->cached_top_offset = -text_info->lines[0].asc - text_info->border_top;
+    state->cached_left_offset = bbox.x_min * render_priv->par_scale_x - text_info->border_x + 0.5;
+    if (state->evt_type & (EVENT_HSCROLL | EVENT_VSCROLL)) {
+        if (state->event_cache_kind == EVENT_CACHE_STATIC ||
+            state->event_cache_kind == EVENT_CACHE_FAD_ONLY ||
+            state->event_cache_kind == EVENT_CACHE_TRANSLATE)
+            state->event_cache_kind = EVENT_CACHE_TRANSLATE;
+        else
+            state->event_cache_kind = EVENT_CACHE_NONE;
+    }
+    if (state->event_cache_kind == EVENT_CACHE_TRANSLATE) {
+        for (int i = 0; i < text_info->length; i++) {
+            const GlyphInfo *gi = &text_info->glyphs[i];
+            if (gi->frx != 0.0 || gi->fry != 0.0 ||
+                (state->have_origin &&
+                 (gi->frz != 0.0 || gi->fax != 0.0 || gi->fay != 0.0))) {
+                state->event_cache_kind = EVENT_CACHE_NONE;
+                break;
+            }
+        }
+    }
+
     render_and_combine_glyphs(state, device_x, device_y);
 
     memset(event_images, 0, sizeof(*event_images));
@@ -3760,8 +4694,7 @@ ass_render_event(RenderContext *state, ASS_Event *event,
     bool batch_deferred = render_priv->batch &&
                           render_priv->batch->n_events > prev_batch_events;
     if (can_use_cache && !batch_deferred &&
-        state->event_cache_kind != EVENT_CACHE_NONE &&
-        !(state->evt_type & (EVENT_HSCROLL | EVENT_VSCROLL))) {
+        state->event_cache_kind != EVENT_CACHE_NONE) {
         event_cache_store(render_priv, &cache_key, state, event_images);
     }
 
@@ -3776,9 +4709,13 @@ ass_render_event(RenderContext *state, ASS_Event *event,
  */
 static void check_cache_limits(ASS_Renderer *priv, CacheStore *cache)
 {
-    if (ass_cache_size(cache->composite_cache) > cache->composite_max_size)
-        ass_event_cache_clear(priv);
     ass_cache_cut(cache->composite_cache, cache->composite_max_size);
+    if (ass_cache_size(cache->composite_cache) > cache->composite_max_size)
+        ass_event_cache_prune_stale(priv);
+    if (ass_cache_size(cache->composite_cache) > cache->composite_max_size) {
+        ass_event_cache_clear(priv);
+        ass_cache_cut(cache->composite_cache, cache->composite_max_size);
+    }
     ass_cache_cut(cache->bitmap_cache, cache->bitmap_max_size);
     ass_cache_cut(cache->outline_cache, cache->glyph_max);
 }
@@ -3950,20 +4887,33 @@ static int fit_rect(Rect *s, Rect *fixed, int *cnt, int dir)
 {
     int i;
     int shift = 0;
+    int n = *cnt;
 
-    if (dir == 1)               // move down
-        for (i = 0; i < *cnt; ++i) {
-            if (s->y1 + shift <= fixed[i].y0 || s->y0 + shift >= fixed[i].y1 ||
+    if (dir == 1) {             // move down
+        for (i = 0; i < n; ++i) {
+            if (fixed[i].y0 >= s->y1 + shift)
+                break;
+            if (s->y0 + shift >= fixed[i].y1 ||
                 s->x1 <= fixed[i].x0 || s->x0 >= fixed[i].x1)
                 continue;
             shift = fixed[i].y1 - s->y0;
-    } else                      // dir == -1, move up
-        for (i = *cnt - 1; i >= 0; --i) {
+        }
+    } else {                    // dir == -1, move up
+        int lo = 0, hi = n;
+        while (lo < hi) {
+            int mid = lo + ((hi - lo) >> 1);
+            if (fixed[mid].y0 < s->y1)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        for (i = lo - 1; i >= 0; --i) {
             if (s->y1 + shift <= fixed[i].y0 || s->y0 + shift >= fixed[i].y1 ||
                 s->x1 <= fixed[i].x0 || s->x0 >= fixed[i].x1)
                 continue;
             shift = fixed[i].y0 - s->y1;
         }
+    }
 
     // fixed[] is sorted by y0, insert after any entries with equal y0;
     // the order among equal y0 does not affect the shifts computed above
@@ -3971,7 +4921,7 @@ static int fit_rect(Rect *s, Rect *fixed, int *cnt, int dir)
         .x0 = s->x0, .y0 = s->y0 + shift,
         .x1 = s->x1, .y1 = s->y1 + shift,
     };
-    int lo = 0, hi = *cnt;
+    int lo = 0, hi = n;
     while (lo < hi) {
         int mid = lo + (hi - lo) / 2;
         if (fixed[mid].y0 <= r.y0)
@@ -3979,7 +4929,7 @@ static int fit_rect(Rect *s, Rect *fixed, int *cnt, int dir)
         else
             hi = mid;
     }
-    memmove(fixed + lo + 1, fixed + lo, (*cnt - lo) * sizeof(*fixed));
+    memmove(fixed + lo + 1, fixed + lo, (n - lo) * sizeof(*fixed));
     fixed[lo] = r;
     (*cnt)++;
 
@@ -4038,6 +4988,11 @@ fix_collisions_fresh(ASS_Renderer *render_priv, EventImages *imgs, int cnt)
     }
 }
 
+static inline int floor_div32(int v)
+{
+    return v >= 0 ? (v / 32) : -(((-1 - v) / 32) + 1);
+}
+
 static void
 fix_collisions(ASS_Renderer *render_priv, EventImages *imgs, int cnt)
 {
@@ -4048,7 +5003,27 @@ fix_collisions(ASS_Renderer *render_priv, EventImages *imgs, int cnt)
     int cnt_used = 0;
     int i, j;
 
-    // fill used[] with fixed events
+    // fill used[] with fixed events; use 128 modular Y-strip buckets when cnt > 32
+    enum { COLL_BUCKETS = 128 };
+    int bhead[COLL_BUCKETS];
+    int *bnext = NULL;
+    int *bidx = NULL;
+    size_t bcap = 0, blen = 0;
+    bool use_buckets = (cnt > 32);
+    if (use_buckets) {
+        for (int b = 0; b < COLL_BUCKETS; b++)
+            bhead[b] = -1;
+        bcap = (size_t) cnt * 2;
+        bnext = malloc(bcap * sizeof(*bnext));
+        bidx = malloc(bcap * sizeof(*bidx));
+        if (!bnext || !bidx) {
+            free(bnext);
+            free(bidx);
+            bnext = bidx = NULL;
+            use_buckets = false;
+        }
+    }
+
     for (i = 0; i < cnt; ++i) {
         ASS_RenderPriv *priv;
         // VSFilter considers events colliding if their intersections area is non-zero,
@@ -4070,23 +5045,84 @@ fix_collisions(ASS_Renderer *render_priv, EventImages *imgs, int cnt)
                 priv->left = 0;
                 priv->width = 0;
             }
-            for (j = 0; j < cnt_used; ++j)
-                if (overlap(&s, used + j)) {    // no, it's not
-                    priv->top = 0;
-                    priv->height = 0;
-                    priv->left = 0;
-                    priv->width = 0;
+            if (priv->height > 0) {
+                if (use_buckets) {
+                    int b0 = floor_div32(s.y0);
+                    int b1 = floor_div32(s.y1 - 1);
+                    unsigned span = (unsigned) b1 - (unsigned) b0;
+                    if (span >= COLL_BUCKETS) {
+                        b0 = 0;
+                        span = COLL_BUCKETS - 1;
+                    }
+                    bool hit = false;
+                    for (unsigned d = 0; d <= span && !hit; d++) {
+                        unsigned b = ((unsigned) b0 + d) & (COLL_BUCKETS - 1);
+                        for (int node = bhead[b]; node != -1; node = bnext[node]) {
+                            if (overlap(&s, used + bidx[node])) {
+                                priv->top = 0;
+                                priv->height = 0;
+                                priv->left = 0;
+                                priv->width = 0;
+                                hit = true;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    for (j = 0; j < cnt_used; ++j) {
+                        if (overlap(&s, used + j)) {    // no, it's not
+                            priv->top = 0;
+                            priv->height = 0;
+                            priv->left = 0;
+                            priv->width = 0;
+                            break;
+                        }
+                    }
                 }
+            }
             if (priv->height > 0) {     // still a fixed event
-                used[cnt_used].y0 = priv->top;
-                used[cnt_used].y1 = priv->top + priv->height;
-                used[cnt_used].x0 = priv->left;
-                used[cnt_used].x1 = priv->left + priv->width;
+                int uidx = cnt_used;
+                used[uidx].y0 = priv->top;
+                used[uidx].y1 = priv->top + priv->height;
+                used[uidx].x0 = priv->left;
+                used[uidx].x1 = priv->left + priv->width;
                 cnt_used++;
+                if (use_buckets) {
+                    int b0 = floor_div32(used[uidx].y0);
+                    int b1 = floor_div32(used[uidx].y1 - 1);
+                    unsigned span = (unsigned) b1 - (unsigned) b0;
+                    if (span >= COLL_BUCKETS) {
+                        b0 = 0;
+                        span = COLL_BUCKETS - 1;
+                    }
+                    for (unsigned d = 0; d <= span; d++) {
+                        unsigned b = ((unsigned) b0 + d) & (COLL_BUCKETS - 1);
+                        if (blen >= bcap) {
+                            size_t ncap = bcap * 2;
+                            int *nn = ncap > bcap ? realloc(bnext, ncap * sizeof(*nn)) : NULL;
+                            int *ni = ncap > bcap ? realloc(bidx, ncap * sizeof(*ni)) : NULL;
+                            if (!nn || !ni) {
+                                free(nn ? nn : bnext);
+                                free(ni ? ni : bidx);
+                                bnext = bidx = NULL;
+                                use_buckets = false;
+                                break;
+                            }
+                            bnext = nn;
+                            bidx = ni;
+                            bcap = ncap;
+                        }
+                        bidx[blen] = uidx;
+                        bnext[blen] = bhead[b];
+                        bhead[b] = (int) blen++;
+                    }
+                }
                 shift_event(render_priv, imgs + i, priv->top - imgs[i].top);
             }
         }
     }
+    free(bnext);
+    free(bidx);
     qsort(used, cnt_used, sizeof(*used), cmp_rect_y0);
 
     // try to fit other events in free spaces
