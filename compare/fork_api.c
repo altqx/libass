@@ -37,6 +37,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <unistd.h>
+#endif
 
 #include "ass.h"
 
@@ -1443,6 +1448,508 @@ static void test_core_perf_invariants(void)
     free(sbuf);
 }
 
+typedef struct {
+    int missing_count;
+    int face_opened_count;
+    char last_path[1024];
+    int last_stage;
+} FontDiagProbe;
+
+static void diag_on_selected(void *data, const ASS_FontSelection *sel)
+{
+    FontDiagProbe *p = data;
+    p->last_stage = sel->stage;
+    if (sel->path)
+        snprintf(p->last_path, sizeof(p->last_path), "%s", sel->path);
+    else if (sel->display_name)
+        snprintf(p->last_path, sizeof(p->last_path), "%s", sel->display_name);
+    else
+        p->last_path[0] = '\0';
+}
+
+static void diag_on_face_opened(void *data, int uid, long face_index, long num_faces,
+                                const char *ps_name, int n_coords, const double *coords)
+{
+    (void) uid; (void) face_index; (void) num_faces;
+    (void) ps_name; (void) n_coords; (void) coords;
+    FontDiagProbe *p = data;
+    p->face_opened_count++;
+}
+
+static void diag_on_glyph_missing(void *data, uint32_t code, const char *family,
+                                  unsigned bold, unsigned italic)
+{
+    (void) code; (void) family; (void) bold; (void) italic;
+    FontDiagProbe *p = data;
+    p->missing_count++;
+}
+
+static int write_file_bytes(const char *path, const char *data, size_t size)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f)
+        return 0;
+    size_t n = fwrite(data, 1, size, f);
+    fclose(f);
+    return n == size;
+}
+
+#ifndef _WIN32
+static void bump_mtime(const char *path, long step)
+{
+    static long base_sec = 0;
+    struct stat st;
+    if (stat(path, &st) != 0)
+        return;
+    if (!base_sec)
+        base_sec = (long) st.st_mtime - 200;
+    base_sec += step;
+    struct timeval tv[2];
+    tv[0].tv_sec = base_sec;
+    tv[0].tv_usec = 0;
+    tv[1].tv_sec = base_sec;
+    tv[1].tv_usec = 0;
+    (void) utimes(path, tv);
+}
+#endif
+
+static void test_fontselect_and_faces(void)
+{
+    // 1. Shared FT_Face / hb_font_t across 24 styles + default_font path + cmap/symbol fonts
+    {
+        size_t f1_sz = 0;
+        char *f1 = read_file(srcdir, "compare/test/font1.ttf", &f1_sz);
+        CHECK(f1 != NULL, "read font1.ttf");
+
+        char def_path[4096];
+        snprintf(def_path, sizeof(def_path), "%s/compare/test/font1.ttf", srcdir);
+
+        ASS_Library *lib = ass_library_init();
+        ass_set_message_cb(lib, msg_callback, NULL);
+        CHECK(load_fonts(lib), "load_fonts for shared face test");
+
+        ASS_Renderer *r = ass_renderer_init(lib);
+        ass_set_frame_size(r, FRAME_W, FRAME_H);
+        ass_set_storage_size(r, FRAME_W, FRAME_H);
+        ass_set_fonts(r, def_path, "Noto Sans", ASS_FONTPROVIDER_NONE, NULL, 0);
+
+        size_t cap = 32768;
+        char *buf = xmalloc(cap);
+        size_t pos = (size_t) snprintf(buf, cap,
+            "[Script Info]\nPlayResX: 640\nPlayResY: 360\n"
+            "[V4+ Styles]\n"
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+            "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+            "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+            "MarginL, MarginR, MarginV, Encoding\n");
+        for (int i = 0; i < 24; i++) {
+            const char *fn = (i % 3 == 0) ? "Noto Sans" :
+                             (i % 3 == 1) ? "nOtO sAnS" : "NoSuchFallbackFamily";
+            pos += (size_t) snprintf(buf + pos, cap - pos,
+                "Style: St%d,%s,%d,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
+                "%d,%d,0,0,100,100,0,0,1,1,0,7,10,10,10,1\n",
+                i, fn, 16 + (i % 5) * 4, (i % 2) ? -1 : 0, (i % 4 >= 2) ? -1 : 0);
+        }
+        pos += (size_t) snprintf(buf + pos, cap - pos,
+            "[Events]\n"
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n");
+        for (int i = 0; i < 24; i++) {
+            pos += (size_t) snprintf(buf + pos, cap - pos,
+                "Dialogue: 0,0:00:00.00,0:00:02.00,St%d,,0,0,0,,{\\pos(%d,%d)}SharedFace %d\n",
+                i, 10 + (i % 4) * 150, 10 + (i / 4) * 55, i);
+        }
+
+        ASS_Track *tr = ass_read_memory(lib, buf, pos, NULL);
+        CHECK(tr != NULL, "parse multi-style shared face script");
+        uint64_t h1 = render_hash(r, tr, 500);
+        CHECK(h1 != hash_frame(NULL), "multi-style shared face rendered non-empty frame");
+
+        // Re-init default_font path to NULL and back to def_path (exercises uid==0 shared slot reset)
+        ass_set_fonts(r, NULL, "Noto Sans", ASS_FONTPROVIDER_NONE, NULL, 0);
+        uint64_t h_null_def = render_hash(r, tr, 500);
+        CHECK(h_null_def != hash_frame(NULL), "render after clearing default_font");
+        ass_set_fonts(r, def_path, "Noto Sans", ASS_FONTPROVIDER_NONE, NULL, 0);
+        uint64_t h2 = render_hash(r, tr, 500);
+        CHECK(h1 == h2, "shared face re-init parity");
+
+        // Also check symbol/arabic cmap parity across repeated renders (matching new_renderer's NULL defaults)
+        ass_set_fonts(r, NULL, NULL, ASS_FONTPROVIDER_NONE, NULL, 0);
+        uint64_t expected[64];
+        render_with_library(library, renderer, NULL, expected, "ref cmap");
+        render_with_library(lib, r, expected, NULL, "shared face cmap pass 1");
+        render_with_library(lib, r, expected, NULL, "shared face cmap pass 2");
+
+        ass_free_track(tr);
+        ass_renderer_done(r);
+        ass_library_done(lib);
+        free(buf);
+        free(f1);
+    }
+
+    // 2. Incremental ass_set_fonts after ass_add_font AND full-rebuild fallback after ass_clear_fonts
+    {
+        uint64_t expected[64];
+        render_with_library(library, renderer, NULL, expected, "all fonts upfront");
+
+        ASS_Library *lib = ass_library_init();
+        ass_set_message_cb(lib, msg_callback, NULL);
+        ASS_Renderer *r = ass_renderer_init(lib);
+        ass_set_frame_size(r, FRAME_W, FRAME_H);
+        ass_set_storage_size(r, FRAME_W, FRAME_H);
+        ass_set_fonts(r, NULL, "Noto Sans CJK KR", ASS_FONTPROVIDER_NONE, NULL, 0);
+
+        // Add fonts incrementally one by one, calling ass_set_fonts after each
+        for (size_t i = 0; i < N_FONTS; i++) {
+            size_t sz = 0;
+            char *data = read_file(srcdir, font_files[i], &sz);
+            CHECK(data != NULL, "read %s", font_files[i]);
+            ass_add_font(lib, font_files[i], data, (int) sz);
+            free(data);
+            ass_set_fonts(r, NULL, NULL, ASS_FONTPROVIDER_NONE, NULL, 0);
+        }
+        render_with_library(lib, r, expected, NULL, "incremental ass_set_fonts wave");
+
+        // Now clear fonts and add ONLY font1.ttf -> fontdata_generation must trigger full rebuild
+        const char *test_sub =
+            "[Script Info]\nPlayResX: 320\nPlayResY: 240\n"
+            "[V4+ Styles]\n"
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+            "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+            "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+            "MarginL, MarginR, MarginV, Encoding\n"
+            "Style: S,Noto Sans,24,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
+            "0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n"
+            "[Events]\n"
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            "Dialogue: 0,0:00:00.00,0:00:02.00,S,,0,0,0,,Hello Clear\n";
+        ASS_Track *tr = ass_read_memory(lib, (char *) test_sub, strlen(test_sub), NULL);
+        uint64_t h_before_clear = render_hash(r, tr, 500);
+
+        ass_clear_fonts(lib);
+        // Add N_FONTS copies of font1.ttf so num_fontdata == old num_emfonts, proving
+        // fontdata_generation (not just num_fontdata < num_emfonts) forces rebuild!
+        size_t f1_sz = 0;
+        char *f1 = read_file(srcdir, "compare/test/font1.ttf", &f1_sz);
+        for (size_t i = 0; i < N_FONTS; i++)
+            ass_add_font(lib, "only_font1.ttf", f1, (int) f1_sz);
+        free(f1);
+        ass_set_fonts(r, NULL, NULL, ASS_FONTPROVIDER_NONE, NULL, 0);
+        uint64_t h_after_clear = render_hash(r, tr, 500);
+
+        // Compare against a fresh renderer with only font1.ttf
+        ASS_Library *lib_ref = ass_library_init();
+        ass_set_message_cb(lib_ref, msg_callback, NULL);
+        f1 = read_file(srcdir, "compare/test/font1.ttf", &f1_sz);
+        ass_add_font(lib_ref, "only_font1.ttf", f1, (int) f1_sz);
+        free(f1);
+        ASS_Renderer *r_ref = new_renderer(lib_ref);
+        ASS_Track *tr_ref = ass_read_memory(lib_ref, (char *) test_sub, strlen(test_sub), NULL);
+        uint64_t h_ref = render_hash(r_ref, tr_ref, 500);
+
+        CHECK(h_before_clear != h_after_clear, "ass_clear_fonts must drop old Noto Sans");
+        CHECK(h_after_clear == h_ref, "ass_clear_fonts full-rebuild parity");
+
+        ass_free_track(tr_ref);
+        ass_renderer_done(r_ref);
+        ass_library_done(lib_ref);
+        ass_free_track(tr);
+        ass_renderer_done(r);
+        ass_library_done(lib);
+    }
+
+    // 3. Growable missing-glyph hash set (>600 unique missing CJK codepoints + epoch reset)
+    {
+        ASS_Library *lib = ass_library_init();
+        ass_set_message_cb(lib, msg_callback, NULL);
+        FontDiagProbe probe = {0};
+        ASS_FontDiagnostics diag = {
+            .version = ASS_FONT_DIAGNOSTICS_VERSION,
+            .glyph_missing = diag_on_glyph_missing,
+        };
+        ass_set_font_diagnostics(lib, &diag, &probe);
+
+        size_t noto_sz = 0;
+        char *noto = read_file(srcdir, "compare/fork-test/noto-sans-subset.ttf", &noto_sz);
+        ass_add_font(lib, "noto-sans-subset.ttf", noto, (int) noto_sz);
+        free(noto);
+
+        ASS_Renderer *r = ass_renderer_init(lib);
+        ass_set_frame_size(r, FRAME_W, FRAME_H);
+        ass_set_storage_size(r, FRAME_W, FRAME_H);
+        ass_set_fonts(r, NULL, "Noto Sans CJK KR", ASS_FONTPROVIDER_NONE, NULL, 0);
+
+        // Build script with 600 unique CJK codepoints U+4E00..U+5057 (plus Hangul U+AC00 present in CJK KR subset)
+        size_t cap = 16384;
+        char *sbuf = xmalloc(cap);
+        size_t pos = (size_t) snprintf(sbuf, cap,
+            "[Script Info]\nPlayResX: 320\nPlayResY: 240\n"
+            "[V4+ Styles]\n"
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+            "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+            "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+            "MarginL, MarginR, MarginV, Encoding\n"
+            "Style: Default,Noto Sans,20,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
+            "0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n"
+            "[Events]\n"
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            "Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,");
+        // 600 unique missing CJK codepoints
+        for (int c = 0; c < 600; c++) {
+            uint32_t cp = 0x4E00u + (uint32_t) c;
+            sbuf[pos++] = (char) (0xE0 | (cp >> 12));
+            sbuf[pos++] = (char) (0x80 | ((cp >> 6) & 0x3F));
+            sbuf[pos++] = (char) (0x80 | (cp & 0x3F));
+        }
+        // Plus Hangul 한 (U+D55C) which is in noto-sans-cjk-kr-subset.otf
+        uint32_t hangul = 0xD55Cu;
+        sbuf[pos++] = (char) (0xE0 | (hangul >> 12));
+        sbuf[pos++] = (char) (0x80 | ((hangul >> 6) & 0x3F));
+        sbuf[pos++] = (char) (0x80 | (hangul & 0x3F));
+        sbuf[pos++] = '\n';
+        sbuf[pos] = '\0';
+
+        ASS_Track *tr = ass_read_memory(lib, sbuf, pos, NULL);
+        CHECK(tr != NULL, "parse 600 missing CJK script");
+
+        // Frame 1: cold misses populate growable set (>512 -> grows to 1024+)
+        probe.missing_count = 0;
+        ass_render_frame(r, tr, 500, NULL);
+        int miss1 = probe.missing_count;
+        CHECK(miss1 >= 600, "expected >=600 missing glyphs on frame 1, got %d", miss1);
+
+        // Force re-shape via resize -> Frame 2 hits cached missing set (must still report same misses!)
+        ass_set_frame_size(r, 320, 240);
+        probe.missing_count = 0;
+        ass_render_frame(r, tr, 500, NULL);
+        int miss2 = probe.missing_count;
+        CHECK(miss2 == miss1, "missing_cache hit parity: frame1=%d frame2=%d", miss1, miss2);
+
+        // Now add CJK KR font WITHOUT calling ass_set_fonts -> epoch bump must clear missing_cache
+        // so Hangul U+AC00 is found on next render!
+        size_t cjk_sz = 0;
+        char *cjk = read_file(srcdir, "compare/fork-test/noto-sans-cjk-kr-subset.otf", &cjk_sz);
+        ass_add_font(lib, "noto-sans-cjk-kr-subset.otf", cjk, (int) cjk_sz);
+        free(cjk);
+        ass_set_frame_size(r, FRAME_W, FRAME_H);
+        probe.missing_count = 0;
+        ass_render_frame(r, tr, 500, NULL);
+        CHECK(probe.missing_count < miss1,
+              "epoch reset did not clear missing_cache after adding CJK font (before=%d after=%d)",
+              miss1, probe.missing_count);
+
+        ass_free_track(tr);
+        ass_renderer_done(r);
+        ass_library_done(lib);
+        free(sbuf);
+    }
+
+    // 4. O(1) font-name hash tie-breaking parity & case-insensitive lookup
+    {
+        ASS_Library *lib = ass_library_init();
+        ass_set_message_cb(lib, msg_callback, NULL);
+        FontDiagProbe probe = {0};
+        ASS_FontDiagnostics diag = {
+            .version = ASS_FONT_DIAGNOSTICS_VERSION,
+            .selected = diag_on_selected,
+            .face_opened = diag_on_face_opened,
+        };
+        ass_set_font_diagnostics(lib, &diag, &probe);
+
+        // Add font1.ttf twice, then font2.otf, then noto-sans-subset.ttf
+        size_t f1_sz = 0, f2_sz = 0, noto_sz = 0;
+        char *f1 = read_file(srcdir, "compare/test/font1.ttf", &f1_sz);
+        char *f2 = read_file(srcdir, "compare/test/font2.otf", &f2_sz);
+        char *noto = read_file(srcdir, "compare/fork-test/noto-sans-subset.ttf", &noto_sz);
+        for (int i = 0; i < 16; i++) {
+            char nm[64];
+            snprintf(nm, sizeof(nm), "dup_f1_%d.ttf", i);
+            ass_add_font(lib, nm, f1, (int) f1_sz);
+        }
+        ass_add_font(lib, "font2.otf", f2, (int) f2_sz);
+        ass_add_font(lib, "noto.ttf", noto, (int) noto_sz);
+        free(f1);
+        free(f2);
+        free(noto);
+
+        ASS_Renderer *r = ass_renderer_init(lib);
+        ass_set_frame_size(r, FRAME_W, FRAME_H);
+        ass_set_storage_size(r, FRAME_W, FRAME_H);
+        ass_set_fonts(r, NULL, "Noto Sans CJK KR", ASS_FONTPROVIDER_NONE, NULL, 0);
+        const char *ci_script =
+            "[Script Info]\nPlayResX: 320\nPlayResY: 240\n"
+            "[V4+ Styles]\n"
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+            "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+            "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+            "MarginL, MarginR, MarginV, Encoding\n"
+            "Style: A,NOTO SANS,24,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
+            "0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n"
+            "Style: B,noto sans,24,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
+            "0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n"
+            "[Events]\n"
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            "Dialogue: 0,0:00:00.00,0:00:02.00,A,,0,0,0,,CaseTest\n"
+            "Dialogue: 0,0:00:02.00,0:00:04.00,B,,0,0,0,,CaseTest\n";
+        ASS_Track *tr = ass_read_memory(lib, (char *) ci_script, strlen(ci_script), NULL);
+        uint64_t ha = render_hash(r, tr, 500);
+        uint64_t hb = render_hash(r, tr, 2500);
+        CHECK(ha == hb && ha != hash_frame(NULL), "case-insensitive hash lookup parity");
+        CHECK(probe.face_opened_count >= 2, "face_opened diagnostic fired for shared faces");
+
+        ass_free_track(tr);
+        ass_renderer_done(r);
+        ass_library_done(lib);
+    }
+
+#ifndef _WIN32
+    // 5. Incremental Fontconfig: new file, subdir file, modified file fallback, deleted file fallback, new subdir fallback
+    {
+        ASS_DefaultFontProvider *provs = NULL;
+        size_t n_provs = 0;
+        int has_fc = 0;
+        ass_get_available_font_providers(library, &provs, &n_provs);
+        for (size_t i = 0; i < n_provs; i++)
+            if (provs[i] == ASS_FONTPROVIDER_FONTCONFIG)
+                has_fc = 1;
+        free(provs);
+
+        if (has_fc) {
+            char tmpl[] = "/tmp/libass_fc_test_XXXXXX";
+            char *root = mkdtemp(tmpl);
+            CHECK(root != NULL, "mkdtemp for fontconfig test");
+            if (root) {
+                char dir_a[256], dir_sub[280], dir_newsub[280], conf_path[280];
+                char p_f1[320], p_f2[320], p_noto[320], p_newsub_noto[320];
+                snprintf(dir_a, sizeof(dir_a), "%s/fonts", root);
+                snprintf(dir_sub, sizeof(dir_sub), "%s/sub", dir_a);
+                snprintf(dir_newsub, sizeof(dir_newsub), "%s/newsub", dir_a);
+                snprintf(conf_path, sizeof(conf_path), "%s/fonts.conf", root);
+                snprintf(p_f1, sizeof(p_f1), "%s/f1.ttf", dir_a);
+                snprintf(p_f2, sizeof(p_f2), "%s/f2.otf", dir_a);
+                snprintf(p_noto, sizeof(p_noto), "%s/noto.ttf", dir_sub);
+                snprintf(p_newsub_noto, sizeof(p_newsub_noto), "%s/noto2.ttf", dir_newsub);
+
+                CHECK(mkdir(dir_a, 0700) == 0 && mkdir(dir_sub, 0700) == 0,
+                      "mkdir fc temp dirs");
+
+                // Point cachedir at a non-writable/non-existent path so Fontconfig scans
+                // live directory contents without same-second disk-cache staleness.
+                char conf_xml[2048];
+                snprintf(conf_xml, sizeof(conf_xml),
+                    "<?xml version=\"1.0\"?>\n"
+                    "<!DOCTYPE fontconfig SYSTEM \"fonts.dtd\">\n"
+                    "<fontconfig>\n"
+                    "  <dir>%s</dir>\n"
+                    "  <dir>%s</dir>\n"
+                    "  <cachedir>%s/nonexistent_cache/nested</cachedir>\n"
+                    "</fontconfig>\n",
+                    dir_sub, dir_a, root);
+                CHECK(write_file_bytes(conf_path, conf_xml, strlen(conf_xml)), "write fonts.conf");
+
+                size_t f1_sz = 0, f2_sz = 0, noto_sz = 0;
+                char *f1 = read_file(srcdir, "compare/test/font1.ttf", &f1_sz);
+                char *f2 = read_file(srcdir, "compare/test/font2.otf", &f2_sz);
+                char *noto = read_file(srcdir, "compare/fork-test/noto-sans-subset.ttf", &noto_sz);
+                CHECK(write_file_bytes(p_f1, f1, f1_sz), "write initial f1.ttf");
+
+                ASS_Library *lib = ass_library_init();
+                ass_set_message_cb(lib, msg_callback, NULL);
+                ASS_Renderer *r = ass_renderer_init(lib);
+                ass_set_frame_size(r, FRAME_W, FRAME_H);
+                ass_set_storage_size(r, FRAME_W, FRAME_H);
+                ass_set_fonts(r, NULL, NULL, ASS_FONTPROVIDER_FONTCONFIG, conf_path, 1);
+
+                const char *fc_sub =
+                    "[Script Info]\nPlayResX: 320\nPlayResY: 240\n"
+                    "[V4+ Styles]\n"
+                    "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+                    "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+                    "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+                    "MarginL, MarginR, MarginV, Encoding\n"
+                    "Style: S,Noto Sans,24,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
+                    "0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n"
+                    "[Events]\n"
+                    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+                    "Dialogue: 0,0:00:00.00,0:00:02.00,S,,0,0,0,,Fontconfig Test\n";
+                ASS_Track *tr = ass_read_memory(lib, (char *) fc_sub, strlen(fc_sub), NULL);
+                uint64_t h_only_f1 = render_hash(r, tr, 500);
+
+                // 5a. Add f2.otf incrementally in dir_a
+                CHECK(write_file_bytes(p_f2, f2, f2_sz), "write f2.otf");
+                bump_mtime(dir_a, 2);
+                ass_set_fonts(r, NULL, NULL, ASS_FONTPROVIDER_FONTCONFIG, conf_path, 1);
+
+                // 5b. Add noto.ttf incrementally in subdir dir_sub
+                CHECK(write_file_bytes(p_noto, noto, noto_sz), "write noto.ttf in subdir");
+                bump_mtime(dir_sub, 2);
+                ass_set_fonts(r, NULL, NULL, ASS_FONTPROVIDER_FONTCONFIG, conf_path, 1);
+                uint64_t h_with_noto = render_hash(r, tr, 500);
+                CHECK(h_with_noto != h_only_f1, "incremental fc add in subdir must pick up Noto Sans");
+
+                // Verify parity vs fresh Fontconfig renderer
+                {
+                    ASS_Library *lref = ass_library_init();
+                    ass_set_message_cb(lref, msg_callback, NULL);
+                    ASS_Renderer *rref = ass_renderer_init(lref);
+                    ass_set_frame_size(rref, FRAME_W, FRAME_H);
+                    ass_set_storage_size(rref, FRAME_W, FRAME_H);
+                    ass_set_fonts(rref, NULL, NULL, ASS_FONTPROVIDER_FONTCONFIG, conf_path, 1);
+                    ASS_Track *tref = ass_read_memory(lref, (char *) fc_sub, strlen(fc_sub), NULL);
+                    CHECK(render_hash(rref, tref, 500) == h_with_noto,
+                          "incremental fc add parity vs fresh fc renderer");
+                    ass_free_track(tref);
+                    ass_renderer_done(rref);
+                    ass_library_done(lref);
+                }
+
+                // 5c. Overwrite noto.ttf with f1.ttf (different size -> triggers full rebuild fallback)
+                CHECK(write_file_bytes(p_noto, f1, f1_sz), "overwrite noto.ttf with f1");
+                bump_mtime(dir_sub, 2);
+                ass_set_fonts(r, NULL, NULL, ASS_FONTPROVIDER_FONTCONFIG, conf_path, 1);
+                uint64_t h_after_mod = render_hash(r, tr, 500);
+                CHECK(h_after_mod != h_with_noto, "modified fc file must trigger full rebuild");
+
+                // 5d. Delete f2.otf and noto.ttf -> triggers full rebuild fallback
+                unlink(p_f2);
+                unlink(p_noto);
+                bump_mtime(dir_a, 2);
+                bump_mtime(dir_sub, 2);
+                ass_set_fonts(r, NULL, NULL, ASS_FONTPROVIDER_FONTCONFIG, conf_path, 1);
+                uint64_t h_after_del = render_hash(r, tr, 500);
+                CHECK(h_after_del == h_only_f1, "deleted fc files must match initial state");
+
+                // 5e. Create new subdirectory + add noto2.ttf -> triggers full rebuild fallback
+                CHECK(mkdir(dir_newsub, 0700) == 0, "mkdir newsub");
+                CHECK(write_file_bytes(p_newsub_noto, noto, noto_sz), "write noto2.ttf in newsub");
+                bump_mtime(dir_a, 2);
+                bump_mtime(dir_newsub, 2);
+                ass_set_fonts(r, NULL, NULL, ASS_FONTPROVIDER_FONTCONFIG, conf_path, 1);
+                uint64_t h_after_newsub = render_hash(r, tr, 500);
+                CHECK(h_after_newsub == h_with_noto, "new subdir in fc must trigger full rebuild");
+
+                ass_free_track(tr);
+                ass_renderer_done(r);
+                ass_library_done(lib);
+                free(f1);
+                free(f2);
+                free(noto);
+
+                unlink(p_newsub_noto);
+                rmdir(dir_newsub);
+                unlink(p_f1);
+                rmdir(dir_sub);
+                rmdir(dir_a);
+                unlink(conf_path);
+                // Clean any fontconfig cache files inside dir_cache before rmdir
+                char rm_cmd[768];
+                snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", root);
+                (void) system(rm_cmd);
+            }
+        }
+    }
+#endif
+}
+
 static void test_readorder_hybrid_set(void)
 {
     const char *hdr =
@@ -1939,6 +2446,7 @@ int main(int argc, char *argv[])
     test_frame_dispatch();
     test_add_font_ref();
     test_core_perf_invariants();
+    test_fontselect_and_faces();
     test_readorder_hybrid_set();
     test_prune_events_prefix_and_holes();
     test_embedded_fonts_uu_decode();

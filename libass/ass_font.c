@@ -116,11 +116,28 @@ static uint32_t convert_unicode_to_mb(FT_Encoding encoding, uint32_t codepoint)
 
     return pack_mbcs_bytes(output_buffer, output_length);
 }
+
+static uint32_t convert_unicode_to_mb_cached(ASS_Font *font, FT_Encoding encoding,
+                                             uint32_t codepoint)
+{
+    (void) font;
+    return convert_unicode_to_mb(encoding, codepoint);
+}
+
+static void ass_font_iconv_free(ASS_Font *font)
+{
+    (void) font;
+}
 #elif defined(CONFIG_ICONV)
 
 #include <iconv.h>
 
-static uint32_t convert_unicode_to_mb(FT_Encoding encoding, uint32_t codepoint)
+struct ass_iconv_cache {
+    iconv_t cd;
+    FT_Encoding encoding;
+};
+
+static iconv_t open_mb_iconv(FT_Encoding encoding)
 {
     typedef struct { const char *names[5]; } EncodingList;
 
@@ -144,20 +161,23 @@ static uint32_t convert_unicode_to_mb(FT_Encoding encoding, uint32_t codepoint)
         encoding_list = (EncodingList) {{"CP1361", "JOHAB", NULL}};
         break;
     default:
-        return 0;
+        return (iconv_t) -1;
     }
 
-    // open iconv context
     const char **encoding_str = encoding_list.names;
     iconv_t cd = (iconv_t) -1;
     while (*encoding_str) {
         cd = iconv_open(*encoding_str, "UTF-32LE");
-        if (cd != (iconv_t) -1) break;
+        if (cd != (iconv_t) -1)
+            break;
         ++encoding_str;
     }
-    if (cd == (iconv_t) -1)
-        return 0;
+    return cd;
+}
 
+static uint32_t convert_unicode_with_iconv(iconv_t cd, uint32_t codepoint,
+                                           bool reset_on_error)
+{
     char input_buffer[4];
     char output_buffer[2]; // MS-flavour encodings only need 2 bytes
     uint32_t result = codepoint;
@@ -174,23 +194,84 @@ static uint32_t convert_unicode_to_mb(FT_Encoding encoding, uint32_t codepoint)
     size_t outbuf_size = sizeof(output_buffer);
     char *inbuf = input_buffer;
     char *outbuf = output_buffer;
-    if (iconv(cd, &inbuf, &inbuf_size, &outbuf, &outbuf_size))
-        goto clean;
+    if (iconv(cd, &inbuf, &inbuf_size, &outbuf, &outbuf_size)) {
+        if (reset_on_error)
+            iconv(cd, NULL, NULL, NULL, NULL);
+        return 0;
+    }
 
     // now we have multibyte string in output_buffer
     // assemble those bytes into uint32_t
     size_t output_length = sizeof(output_buffer) - outbuf_size;
-    result = pack_mbcs_bytes(output_buffer, output_length);
+    return pack_mbcs_bytes(output_buffer, output_length);
+}
 
-clean:
+static uint32_t convert_unicode_to_mb(FT_Encoding encoding, uint32_t codepoint)
+{
+    iconv_t cd = open_mb_iconv(encoding);
+    if (cd == (iconv_t) -1)
+        return 0;
+
+    uint32_t result = convert_unicode_with_iconv(cd, codepoint, false);
     iconv_close(cd);
     return result;
+}
+
+static uint32_t convert_unicode_to_mb_cached(ASS_Font *font, FT_Encoding encoding,
+                                             uint32_t codepoint)
+{
+    if (!font)
+        return convert_unicode_to_mb(encoding, codepoint);
+
+    struct ass_iconv_cache *ic = font->mb_iconv;
+    if (!ic) {
+        ic = malloc(sizeof(*ic));
+        if (!ic)
+            return convert_unicode_to_mb(encoding, codepoint);
+        ic->cd = (iconv_t) -1;
+        ic->encoding = FT_ENCODING_NONE;
+        font->mb_iconv = ic;
+    }
+
+    if (ic->encoding != encoding) {
+        if (ic->cd != (iconv_t) -1)
+            iconv_close(ic->cd);
+        ic->cd = open_mb_iconv(encoding);
+        ic->encoding = encoding;
+    }
+
+    if (ic->cd == (iconv_t) -1)
+        return 0;
+
+    return convert_unicode_with_iconv(ic->cd, codepoint, true);
+}
+
+static void ass_font_iconv_free(ASS_Font *font)
+{
+    if (font->mb_iconv) {
+        if (font->mb_iconv->cd != (iconv_t) -1)
+            iconv_close(font->mb_iconv->cd);
+        free(font->mb_iconv);
+        font->mb_iconv = NULL;
+    }
 }
 #else
 static uint32_t convert_unicode_to_mb(FT_Encoding encoding, uint32_t codepoint) {
     // just a stub
     // we can't handle this cmap, fallback
     return 0;
+}
+
+static uint32_t convert_unicode_to_mb_cached(ASS_Font *font, FT_Encoding encoding,
+                                             uint32_t codepoint)
+{
+    (void) font;
+    return convert_unicode_to_mb(encoding, codepoint);
+}
+
+static void ass_font_iconv_free(ASS_Font *font)
+{
+    (void) font;
 }
 #endif
 
@@ -276,11 +357,17 @@ static bool convert_unicode_to_legacy_symbol(FT_Face face, uint32_t symbol, uint
     return false;
 }
 
-static uint32_t convert_unicode_to_ms_symbol(FT_Face face, uint32_t symbol)
+static void init_symbol_cache(FT_Face face, ASS_FontSymbolCache *sc)
 {
-    uint32_t legacy_symbol;
-    if (convert_unicode_to_legacy_symbol(face, symbol, &legacy_symbol))
-        return legacy_symbol;
+    sc->cmap = face->charmap;
+    sc->symbol_offset = 0;
+    sc->is_symbol_glyph_set = 0;
+    sc->valid = 0;
+
+    if (!face->charmap ||
+        face->charmap->platform_id != TT_PLATFORM_MICROSOFT ||
+        face->charmap->encoding_id != TT_MS_ID_SYMBOL_CS)
+        return;
 
     // GDI only supports cmap format 4 for symbol fonts
     // GDI reads the cmap's first segment startCount and
@@ -311,19 +398,40 @@ static uint32_t convert_unicode_to_ms_symbol(FT_Face face, uint32_t symbol)
                     os2->panose[0] == 5 && /* PAN_FAMILY_PICTORIAL */
                     (os2->fsSelection & 0xFF) == 0 /* ANSI_CHARSET */);
 
-    if (!is_symbol_glyph_set)
+    sc->symbol_offset = offset;
+    sc->is_symbol_glyph_set = is_symbol_glyph_set ? 1 : 0;
+    sc->valid = 1;
+}
+
+static uint32_t convert_unicode_to_ms_symbol_cached(FT_Face face,
+                                                    uint8_t arabic_charset,
+                                                    ASS_FontSymbolCache *sc,
+                                                    uint32_t symbol)
+{
+    if (arabic_charset == 1)
+        return ass_font_charmap_arabic_simplified(symbol);
+    if (arabic_charset == 2)
+        return ass_font_charmap_arabic_traditional(symbol);
+
+    if (!sc->valid || sc->cmap != face->charmap)
+        init_symbol_cache(face, sc);
+
+    if (!sc->is_symbol_glyph_set)
         return symbol;
 
     if (symbol <= 0xFF)
-        // TODO: Use the codepage of the language track: https://github.com/libass/libass/issues/319#issuecomment-1457223424
-        // GDI use the codepage of the system to get the glyph id.
-        // There is an exception to that.
-        // If the system code page is 932, 936, 949, or 950, it will actually use 1252.
-        return offset + symbol;
+        return sc->symbol_offset + symbol;
     else if (symbol >= 0xF020 && symbol <= 0xF0FF)
-        return offset + (symbol & 0xFF);
+        return sc->symbol_offset + (symbol & 0xFF);
 
     return 0;
+}
+
+static uint32_t convert_unicode_to_ms_symbol(FT_Face face, uint32_t symbol)
+{
+    ASS_FontSymbolCache sc = {0};
+    return convert_unicode_to_ms_symbol_cached(face, detect_arabic_charset(face),
+                                               &sc, symbol);
 }
 
 /**
@@ -331,28 +439,33 @@ static uint32_t convert_unicode_to_ms_symbol(FT_Face face, uint32_t symbol)
  * (currently all non-Unicode Microsoft cmap)
  */
 
-uint32_t ass_font_index_magic_cached(FT_Face face, uint8_t arabic_charset,
+uint32_t ass_font_index_magic_cached(ASS_Font *font, int face_index,
                                      uint32_t symbol)
 {
+    FT_Face face = font->faces[face_index];
     if (!face->charmap)
         return symbol;
 
     if (face->charmap->platform_id == TT_PLATFORM_MICROSOFT) {
         switch (face->charmap->encoding_id) {
-        case TT_MS_ID_UNICODE_CS:
+        case TT_MS_ID_UNICODE_CS: {
+            uint8_t arabic_charset = font->faces_arabic_charset[face_index];
             if (arabic_charset == 0)
                 return symbol;
             if (arabic_charset == 1)
                 return ass_font_charmap_arabic_simplified(symbol);
             return ass_font_charmap_arabic_traditional(symbol);
+        }
         case TT_MS_ID_SYMBOL_CS:
-            return convert_unicode_to_ms_symbol(face, symbol);
+            return convert_unicode_to_ms_symbol_cached(
+                face, font->faces_arabic_charset[face_index],
+                &font->faces_symbol_cache[face_index], symbol);
         case TT_MS_ID_SJIS:
         case TT_MS_ID_GB2312:
         case TT_MS_ID_BIG_5:
         case TT_MS_ID_WANSUNG:
         case TT_MS_ID_JOHAB:
-            return convert_unicode_to_mb(face->charmap->encoding, symbol);
+            return convert_unicode_to_mb_cached(font, face->charmap->encoding, symbol);
         default:
             return symbol;
         }
@@ -531,6 +644,31 @@ FT_Face ass_face_stream(ASS_Library *lib, FT_Library ftlib, const char *name,
     return face;
 }
 
+static void report_face_opened(ASS_Font *font, int uid, FT_Face face)
+{
+    if (!font->library->font_diagnostics.face_opened)
+        return;
+
+    double coords[16];
+    int n_coords = 0;
+#if FREETYPE_MAJOR > 2 || (FREETYPE_MAJOR == 2 && FREETYPE_MINOR >= 9)
+    // FT_Get_Var_Design_Coordinates needs 2.7.1, FT_Done_MM_Var 2.9
+    FT_MM_Var *mm = NULL;
+    if (FT_HAS_MULTIPLE_MASTERS(face) && !FT_Get_MM_Var(face, &mm)) {
+        FT_Fixed fixed[16];
+        n_coords = FFMIN((int) mm->num_axis, 16);
+        if (FT_Get_Var_Design_Coordinates(face, n_coords, fixed))
+            n_coords = 0;
+        for (int c = 0; c < n_coords; c++)
+            coords[c] = fixed[c] / 65536.0;
+        FT_Done_MM_Var(font->ftlibrary, mm);
+    }
+#endif
+    font->library->font_diagnostics.face_opened(
+        font->library->font_diagnostics_data, uid, face->face_index,
+        face->num_faces, FT_Get_Postscript_Name(face), n_coords, coords);
+}
+
 /**
  * \brief Select a face with the given charcode and add it to ASS_Font
  * \return index of the new face in font->faces, -1 if failed
@@ -539,9 +677,12 @@ static int add_face(ASS_FontSelector *fontsel, ASS_Font *font, uint32_t ch)
 {
     char *path;
     char *postscript_name = NULL;
-    int i, index, uid;
+    int i, index, uid = 0;
     ASS_FontStream stream = { NULL, NULL };
-    FT_Face face;
+    FT_Face face = NULL;
+    struct hb_font_t *hb_font = NULL;
+    uint8_t arabic_charset = 0;
+    bool metrics_set = false;
     int ret = -1;
 
     if (font->n_faces == ASS_FONT_MAX_FACES)
@@ -561,6 +702,34 @@ static int add_face(ASS_FontSelector *fontsel, ASS_Font *font, uint32_t ch)
         }
     }
 
+    if (ass_fontselect_get_shared_face(fontsel, uid, &face, &hb_font,
+                                       &arabic_charset, &metrics_set)) {
+        if (!metrics_set) {
+            set_font_metrics(face);
+            arabic_charset = detect_arabic_charset(face);
+        }
+        font->faces[font->n_faces] = face;
+        font->faces_uid[font->n_faces] = uid;
+        font->faces_arabic_charset[font->n_faces] = arabic_charset;
+        init_symbol_cache(face, &font->faces_symbol_cache[font->n_faces]);
+        if (hb_font) {
+            font->hb_fonts[font->n_faces] = hb_font;
+            if (!metrics_set)
+                ass_fontselect_set_shared_face(fontsel, uid, face, hb_font,
+                                               arabic_charset);
+        } else {
+            if (!ass_create_hb_font(font, font->n_faces)) {
+                FT_Done_Face(face);
+                goto fail;
+            }
+            ass_fontselect_set_shared_face(fontsel, uid, face,
+                                           font->hb_fonts[font->n_faces],
+                                           arabic_charset);
+        }
+        report_face_opened(font, uid, face);
+        return font->n_faces++;
+    }
+
     if (stream.func) {
         face = ass_face_stream(font->library, font->ftlibrary, path,
                                &stream, index);
@@ -572,37 +741,24 @@ static int add_face(ASS_FontSelector *fontsel, ASS_Font *font, uint32_t ch)
     if (!face)
         return -1;
 
-    if (font->library->font_diagnostics.face_opened) {
-        double coords[16];
-        int n_coords = 0;
-#if FREETYPE_MAJOR > 2 || (FREETYPE_MAJOR == 2 && FREETYPE_MINOR >= 9)
-        // FT_Get_Var_Design_Coordinates needs 2.7.1, FT_Done_MM_Var 2.9
-        FT_MM_Var *mm = NULL;
-        if (FT_HAS_MULTIPLE_MASTERS(face) && !FT_Get_MM_Var(face, &mm)) {
-            FT_Fixed fixed[16];
-            n_coords = FFMIN((int) mm->num_axis, 16);
-            if (FT_Get_Var_Design_Coordinates(face, n_coords, fixed))
-                n_coords = 0;
-            for (int c = 0; c < n_coords; c++)
-                coords[c] = fixed[c] / 65536.0;
-            FT_Done_MM_Var(font->ftlibrary, mm);
-        }
-#endif
-        font->library->font_diagnostics.face_opened(
-            font->library->font_diagnostics_data, uid, face->face_index,
-            face->num_faces, FT_Get_Postscript_Name(face), n_coords, coords);
-    }
+    report_face_opened(font, uid, face);
 
     ass_charmap_magic(font->library, face);
     set_font_metrics(face);
 
+    arabic_charset = detect_arabic_charset(face);
     font->faces[font->n_faces] = face;
     font->faces_uid[font->n_faces] = uid;
-    font->faces_arabic_charset[font->n_faces] = detect_arabic_charset(face);
+    font->faces_arabic_charset[font->n_faces] = arabic_charset;
+    init_symbol_cache(face, &font->faces_symbol_cache[font->n_faces]);
     if (!ass_create_hb_font(font, font->n_faces)) {
         FT_Done_Face(face);
         goto fail;
     }
+
+    ass_fontselect_set_shared_face(fontsel, uid, face,
+                                   font->hb_fonts[font->n_faces],
+                                   arabic_charset);
 
     ret = font->n_faces++;
 
@@ -632,8 +788,12 @@ size_t ass_font_construct(void *key, void *value, void *priv)
     font->library = render_priv->library;
     font->ftlibrary = render_priv->ftlibrary;
     font->n_faces = 0;
+    memset(font->faces_symbol_cache, 0, sizeof(font->faces_symbol_cache));
+    font->mb_iconv = NULL;
     font->missing_cache_epoch = ass_fontselect_epoch(render_priv->fontselect);
-    memset(font->missing_cache, 0, sizeof(font->missing_cache));
+    font->missing_cache = NULL;
+    font->missing_cache_cap = 0;
+    font->missing_cache_count = 0;
     font->desc.family = desc->family;
     font->desc.bold = desc->bold;
     font->desc.italic = desc->italic;
@@ -763,6 +923,15 @@ static void ass_glyph_italicize(FT_Face face)
     FT_Outline_Transform(&face->glyph->outline, &xfrm);
 }
 
+static inline uint32_t missing_hash(uint32_t symbol)
+{
+    uint32_t h = symbol * 0x9E3779B1u;
+    return h ^ (h >> 16);
+}
+
+#define MISSING_CACHE_INIT_CAP 64u
+#define MISSING_CACHE_MAX_CAP  16384u
+
 /**
  * \brief Get glyph and face index
  * Finds a face that has the requested codepoint and returns both face
@@ -788,7 +957,7 @@ int ass_font_get_index(ASS_FontSelector *fontsel, ASS_Font *font,
 
     for (i = 0; i < font->n_faces && index == 0; ++i) {
         face = font->faces[i];
-        index = ass_font_index_magic_cached(face, font->faces_arabic_charset[i], symbol);
+        index = ass_font_index_magic_cached(font, i, symbol);
         if (index)
             index = FT_Get_Char_Index(face, index);
         if (index)
@@ -798,18 +967,28 @@ int ass_font_get_index(ASS_FontSelector *fontsel, ASS_Font *font,
     if (index == 0) {
         uint32_t epoch = ass_fontselect_epoch(fontsel);
         if (font->missing_cache_epoch != epoch) {
-            memset(font->missing_cache, 0, sizeof(font->missing_cache));
+            if (font->missing_cache)
+                memset(font->missing_cache, 0,
+                       font->missing_cache_cap * sizeof(uint32_t));
+            font->missing_cache_count = 0;
             font->missing_cache_epoch = epoch;
         }
-        unsigned slot = ((uint32_t) (symbol * 0x9E3779B1u)) >> 24;
-        if (font->missing_cache[slot] == symbol) {
-            if (font->library->font_diagnostics.glyph_missing)
-                font->library->font_diagnostics.glyph_missing(
-                    font->library->font_diagnostics_data, symbol,
-                    font->desc.family.str, font->desc.bold, font->desc.italic);
-            *face_index = 0;
-            *glyph_index = 0;
-            return 0;
+        if (font->missing_cache_cap > 0) {
+            uint32_t mask = font->missing_cache_cap - 1;
+            uint32_t pos = missing_hash(symbol) & mask;
+            while (font->missing_cache[pos] != 0) {
+                if (font->missing_cache[pos] == symbol) {
+                    if (font->library->font_diagnostics.glyph_missing)
+                        font->library->font_diagnostics.glyph_missing(
+                            font->library->font_diagnostics_data, symbol,
+                            font->desc.family.str, font->desc.bold,
+                            font->desc.italic);
+                    *face_index = 0;
+                    *glyph_index = 0;
+                    return 0;
+                }
+                pos = (pos + 1) & mask;
+            }
         }
 
         int face_idx;
@@ -820,21 +999,23 @@ int ass_font_get_index(ASS_FontSelector *fontsel, ASS_Font *font,
         face_idx = *face_index = add_face(fontsel, font, symbol);
         if (face_idx >= 0) {
             face = font->faces[face_idx];
-            uint8_t arabic = font->faces_arabic_charset[face_idx];
-            index = ass_font_index_magic_cached(face, arabic, symbol);
+            index = ass_font_index_magic_cached(font, face_idx, symbol);
             if (index)
                 index = FT_Get_Char_Index(face, index);
             if (index == 0 && face->num_charmaps > 0) {
                 int i;
+                FT_CharMap saved_cmap = face->charmap;
                 ass_msg(font->library, MSGL_WARN,
                     "Glyph 0x%X not found, broken font? Trying all charmaps", symbol);
                 for (i = 0; i < face->num_charmaps; i++) {
                     FT_Set_Charmap(face, face->charmaps[i]);
-                    index = ass_font_index_magic_cached(face, arabic, symbol);
+                    index = ass_font_index_magic_cached(font, face_idx, symbol);
                     if (index)
                         index = FT_Get_Char_Index(face, index);
                     if (index) break;
                 }
+                if (index == 0 && saved_cmap)
+                    FT_Set_Charmap(face, saved_cmap);
             }
             if (index == 0) {
                 ass_msg(font->library, MSGL_ERR,
@@ -843,9 +1024,43 @@ int ass_font_get_index(ASS_FontSelector *fontsel, ASS_Font *font,
                         font->desc.italic);
             }
         }
-        // No face has it: either the added face lacks it or none was found.
+        // No face has it: insert into lazily allocated, growable open-addressed hash set.
         if (index == 0) {
-            font->missing_cache[slot] = symbol;
+            if (font->missing_cache_cap == 0 ||
+                (font->missing_cache_count + 1) * 10 >= font->missing_cache_cap * 7) {
+                uint32_t new_cap = font->missing_cache_cap
+                    ? font->missing_cache_cap * 2 : MISSING_CACHE_INIT_CAP;
+                if (new_cap <= MISSING_CACHE_MAX_CAP) {
+                    uint32_t *new_tbl = calloc(new_cap, sizeof(uint32_t));
+                    if (new_tbl) {
+                        uint32_t nmask = new_cap - 1;
+                        for (uint32_t k = 0; k < font->missing_cache_cap; k++) {
+                            uint32_t v = font->missing_cache[k];
+                            if (v) {
+                                uint32_t p = missing_hash(v) & nmask;
+                                while (new_tbl[p])
+                                    p = (p + 1) & nmask;
+                                new_tbl[p] = v;
+                            }
+                        }
+                        free(font->missing_cache);
+                        font->missing_cache = new_tbl;
+                        font->missing_cache_cap = new_cap;
+                    }
+                }
+            }
+            if (font->missing_cache &&
+                font->missing_cache_count * 10 < font->missing_cache_cap * 8) {
+                uint32_t mask = font->missing_cache_cap - 1;
+                uint32_t pos = missing_hash(symbol) & mask;
+                while (font->missing_cache[pos] != 0 &&
+                       font->missing_cache[pos] != symbol)
+                    pos = (pos + 1) & mask;
+                if (font->missing_cache[pos] == 0) {
+                    font->missing_cache[pos] = symbol;
+                    font->missing_cache_count++;
+                }
+            }
             if (font->library->font_diagnostics.glyph_missing)
                 font->library->font_diagnostics.glyph_missing(
                     font->library->font_diagnostics_data, symbol,
@@ -913,11 +1128,16 @@ void ass_font_clear(ASS_Font *font)
 {
     int i;
     for (i = 0; i < font->n_faces; ++i) {
-        if (font->faces[i])
-            FT_Done_Face(font->faces[i]);
         if (font->hb_fonts[i])
             hb_font_destroy(font->hb_fonts[i]);
+        if (font->faces[i])
+            FT_Done_Face(font->faces[i]);
     }
+    ass_font_iconv_free(font);
+    free(font->missing_cache);
+    font->missing_cache = NULL;
+    font->missing_cache_cap = 0;
+    font->missing_cache_count = 0;
     free((char *) font->desc.family.str);
 }
 
