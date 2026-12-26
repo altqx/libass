@@ -117,6 +117,9 @@ static bool render_context_init(RenderContext *state, ASS_Renderer *priv)
 
 static void render_context_done(RenderContext *state)
 {
+    ass_cache_dec_ref(state->clip_drawing_outline);
+    state->clip_drawing_outline = NULL;
+
     ass_rasterizer_done(&state->rasterizer);
     ass_blur_context_done(&state->blur_ctx);
 
@@ -225,11 +228,11 @@ void ass_renderer_done(ASS_Renderer *render_priv)
 
     ass_cache_done(render_priv->cache.composite_cache);
     ass_cache_done(render_priv->cache.bitmap_cache);
+    ass_cache_done(render_priv->cache.tags_cache);
     ass_cache_done(render_priv->cache.outline_cache);
     ass_cache_done(render_priv->cache.face_size_metrics_cache);
     ass_cache_done(render_priv->cache.metrics_cache);
     ass_cache_done(render_priv->cache.font_cache);
-    ass_cache_done(render_priv->cache.tags_cache);
 
     if (render_priv->fontselect)
         ass_fontselect_free(render_priv->fontselect);
@@ -704,6 +707,8 @@ static bool quantize_transform(double m[3][3], ASS_Vector *pos,
     key->matrix_x.x = qm[0][0];  key->matrix_x.y = qm[0][1];
     key->matrix_y.x = qm[1][0];  key->matrix_y.y = qm[1][1];
     key->matrix_z.x = qm[2][0];  key->matrix_z.y = qm[2][1];
+    key->clip_min.x = key->clip_min.y = 0;
+    key->clip_max.x = key->clip_max.y = 0;
     return true;
 }
 
@@ -835,16 +840,92 @@ static void flush_clips(FrameBatch *batch)
     batch->clip_pixels = 0;
 }
 
+static double restore_blur(int qblur);
+int ass_be_padding(int be);
+
+static inline int32_t floor_align(int32_t v, int32_t align)
+{
+    return v - (int32_t) ((uint32_t) v & (uint32_t) (align - 1));
+}
+
+static inline int32_t ceil_align(int32_t v, int32_t align)
+{
+    return floor_align(v + align - 1, align);
+}
+
 static void prepare_vector_clip(RenderContext *state, ImageContext *context)
 {
     if (!state->clip_drawing_text.str)
         return;
 
     ASS_Renderer *render_priv = state->renderer;
+    FrameBatch *batch = render_priv->batch;
 
-    OutlineHashKey ol_key;
-    ol_key.type = OUTLINE_DRAWING;
-    ol_key.u.drawing.text = state->clip_drawing_text;
+    // Compute target bbox of all visible event bitmaps intersected with screen
+    ASS_Rect target;
+    rectangle_reset(&target);
+    for (unsigned i = 0; i < context->n_bitmaps; i++) {
+        CombinedBitmapInfo *bi = &context->bitmaps[i];
+        CompositeHashValue *img = bi->image;
+        if (!img)
+            continue;
+        if (img->bm.buffer || img->bm_o.buffer || img->bm_s.buffer) {
+            if (img->bm.buffer)
+                rectangle_update(&target,
+                                 bi->x + img->bm.left, bi->y + img->bm.top,
+                                 bi->x + img->bm.left + img->bm.w,
+                                 bi->y + img->bm.top + img->bm.h);
+            if (img->bm_o.buffer)
+                rectangle_update(&target,
+                                 bi->x + img->bm_o.left, bi->y + img->bm_o.top,
+                                 bi->x + img->bm_o.left + img->bm_o.w,
+                                 bi->y + img->bm_o.top + img->bm_o.h);
+            if (img->bm_s.buffer)
+                rectangle_update(&target,
+                                 bi->x + img->bm_s.left, bi->y + img->bm_s.top,
+                                 bi->x + img->bm_s.left + img->bm_s.w,
+                                 bi->y + img->bm_s.top + img->bm_s.h);
+        } else if (batch && batch->n_composites > 0 && bi->bitmap_count > 0) {
+            // Deferred composite in FrameBatch: compute conservative bounds from bitmap_refs
+            int bord = ass_be_padding(bi->filter.be);
+            double r2x = restore_blur(bi->filter.blur_x);
+            double r2y = restore_blur(bi->filter.blur_y);
+            int bpad_x = bord + (r2x > 0.001 ? (int) ceil(sqrt(r2x) * 8.5) + 8 : 0);
+            int bpad_y = bord + (r2y > 0.001 ? (int) ceil(sqrt(r2y) * 8.5) + 8 : 0);
+            int sh_min_x = 0, sh_max_x = 0, sh_min_y = 0, sh_max_y = 0;
+            if (bi->filter.flags & FILTER_NONZERO_SHADOW) {
+                int sx = bi->filter.shadow.x >> 6;
+                int sy = bi->filter.shadow.y >> 6;
+                sh_min_x = FFMIN(0, sx - 1);
+                sh_max_x = FFMAX(0, sx + 1);
+                sh_min_y = FFMIN(0, sy - 1);
+                sh_max_y = FFMAX(0, sy + 1);
+            }
+            const BitmapRef *refs = state->text_info.bitmap_refs + bi->first_bitmap;
+            for (int j = 0; j < bi->bitmap_count; j++) {
+                if (refs[j].bm) {
+                    int x0 = bi->x + refs[j].pos.x + refs[j].bm->left - bpad_x + sh_min_x;
+                    int y0 = bi->y + refs[j].pos.y + refs[j].bm->top  - bpad_y + sh_min_y;
+                    int x1 = bi->x + refs[j].pos.x + refs[j].bm->left + refs[j].bm->w + bpad_x + sh_max_x;
+                    int y1 = bi->y + refs[j].pos.y + refs[j].bm->top  + refs[j].bm->h + bpad_y + sh_max_y;
+                    rectangle_update(&target, x0, y0, x1, y1);
+                }
+                if (refs[j].bm_o) {
+                    int x0 = bi->x + refs[j].pos_o.x + refs[j].bm_o->left - bpad_x + sh_min_x;
+                    int y0 = bi->y + refs[j].pos_o.y + refs[j].bm_o->top  - bpad_y + sh_min_y;
+                    int x1 = bi->x + refs[j].pos_o.x + refs[j].bm_o->left + refs[j].bm_o->w + bpad_x + sh_max_x;
+                    int y1 = bi->y + refs[j].pos_o.y + refs[j].bm_o->top  + refs[j].bm_o->h + bpad_y + sh_max_y;
+                    rectangle_update(&target, x0, y0, x1, y1);
+                }
+            }
+        }
+    }
+    target.x_min = FFMAX(target.x_min, 0);
+    target.y_min = FFMAX(target.y_min, 0);
+    target.x_max = FFMIN(target.x_max, render_priv->width);
+    target.y_max = FFMIN(target.y_max, render_priv->height);
+    if (target.x_min >= target.x_max || target.y_min >= target.y_max)
+        return;
 
     double m[3][3] = {{0}};
     int32_t scale_base = lshiftwrapi(1, state->clip_drawing_scale - 1);
@@ -858,10 +939,69 @@ static void prepare_vector_clip(RenderContext *state, ImageContext *context)
 
     ASS_Vector pos;
     BitmapHashKey key;
-    key.outline = ass_cache_get(render_priv->cache.outline_cache, &ol_key, render_priv);
-    if (!key.outline || !key.outline->valid ||
-            !quantize_transform(m, &pos, NULL, true, &key))
+    if (state->clip_drawing_outline) {
+        key.outline = state->clip_drawing_outline;
+    } else {
+        OutlineHashKey ol_key;
+        ol_key.type = OUTLINE_DRAWING;
+        ol_key.u.drawing.text = state->clip_drawing_text;
+        key.outline = ass_cache_get(render_priv->cache.outline_cache, &ol_key, render_priv);
+    }
+    if (!key.outline || !key.outline->valid)
         return;
+
+    const ASS_Rect *cb = &key.outline->cbox;
+    if (cb->x_min > cb->x_max || cb->y_min > cb->y_max) {
+        if (!state->clip_drawing_mode)
+            context->n_bitmaps = 0;
+        return;
+    }
+
+    double dclx0 = (cb->x_min * m[0][0] + m[0][2]) / 64.0;
+    double dcly0 = (cb->y_min * m[1][1] + m[1][2]) / 64.0;
+    double dclx1 = (cb->x_max * m[0][0] + m[0][2]) / 64.0;
+    double dcly1 = (cb->y_max * m[1][1] + m[1][2]) / 64.0;
+    bool finite_clip = dclx0 > -1e8 && dclx1 < 1e8 && dcly0 > -1e8 && dcly1 < 1e8;
+
+    int32_t clx0 = 0, cly0 = 0, clx1 = 0, cly1 = 0;
+    int32_t ix0 = target.x_min, iy0 = target.y_min;
+    int32_t ix1 = target.x_max, iy1 = target.y_max;
+    if (finite_clip) {
+        clx0 = (int32_t) floor(dclx0) - 2;
+        cly0 = (int32_t) floor(dcly0) - 2;
+        clx1 = (int32_t) ceil(dclx1) + 2;
+        cly1 = (int32_t) ceil(dcly1) + 2;
+
+        ix0 = FFMAX(clx0, target.x_min);
+        iy0 = FFMAX(cly0, target.y_min);
+        ix1 = FFMIN(clx1, target.x_max);
+        iy1 = FFMIN(cly1, target.y_max);
+
+        if (ix0 >= ix1 || iy0 >= iy1) {
+            if (!state->clip_drawing_mode)
+                context->n_bitmaps = 0;
+            return;
+        }
+    }
+
+    if (!quantize_transform(m, &pos, NULL, true, &key))
+        return;
+
+    // Rasterize only the 64px-snapped overlap window when the clip bbox is much
+    // larger than the actual subtitle target region (or non-finite).
+    bool use_window = !finite_clip;
+    if (finite_clip) {
+        int64_t clip_area = (int64_t) (clx1 - clx0) * (int64_t) (cly1 - cly0);
+        int64_t target_area = (int64_t) (ix1 - ix0) * (int64_t) (iy1 - iy0);
+        if (clip_area > 2 * target_area && clip_area > 128 * 128)
+            use_window = true;
+    }
+    if (use_window) {
+        key.clip_min.x = floor_align(ix0, 64) - pos.x;
+        key.clip_min.y = floor_align(iy0, 64) - pos.y;
+        key.clip_max.x = ceil_align(ix1, 64) - pos.x;
+        key.clip_max.y = ceil_align(iy1, 64) - pos.y;
+    }
 
     context->mask = ass_cache_get(render_priv->cache.bitmap_cache, &key, state);
     context->pos = pos;
@@ -1370,6 +1510,8 @@ static void free_render_context(RenderContext *state)
     state->family.len = 0;
     state->clip_drawing_text.str = NULL;
     state->clip_drawing_text.len = 0;
+    ass_cache_dec_ref(state->clip_drawing_outline);
+    state->clip_drawing_outline = NULL;
     state->text_info.length = 0;
 }
 
@@ -1476,8 +1618,13 @@ size_t ass_outline_construct(void *key, void *value, void *priv)
             if (!ass_drawing_parse(&v->outline[0], &bbox, text, render_priv->library))
                 return 1;
 
-            v->advance = bbox.x_max - bbox.x_min;
-            v->asc = bbox.y_max - bbox.y_min;
+            if (bbox.x_min <= bbox.x_max && bbox.y_min <= bbox.y_max) {
+                v->advance = bbox.x_max - bbox.x_min;
+                v->asc = bbox.y_max - bbox.y_min;
+            } else {
+                v->advance = 0;
+                v->asc = 0;
+            }
             v->desc = 0;
             break;
         }
@@ -1595,11 +1742,99 @@ static void calc_transform_matrix(RenderContext *state,
  * After that, bitmaps are added to the cache.
  * They are returned in info->bm (glyph), info->bm_o (outline).
  */
+// Compute conservative screen-space pixel bbox of an outline under 3x3 matrix `m`.
+// Returns false if perspective crosses near plane (z <= 0.1) or coordinates exceed safe range.
+static bool project_cbox_screen(const ASS_Rect *cbox, const double m[3][3],
+                                double pad_x, double pad_y,
+                                int32_t *ox0, int32_t *oy0,
+                                int32_t *ox1, int32_t *oy1)
+{
+    if (cbox->x_min > cbox->x_max || cbox->y_min > cbox->y_max)
+        return false;
+    double xs[2] = { (double) cbox->x_min - pad_x, (double) cbox->x_max + pad_x };
+    double ys[2] = { (double) cbox->y_min - pad_y, (double) cbox->y_max + pad_y };
+    double min_x = 1e30, min_y = 1e30, max_x = -1e30, max_y = -1e30;
+    for (int ix = 0; ix < 2; ix++) {
+        for (int iy = 0; iy < 2; iy++) {
+            double z = m[2][0] * xs[ix] + m[2][1] * ys[iy] + m[2][2];
+            if (!(z > 0.1))
+                return false;
+            double inv_z = 1.0 / (z * 64.0);
+            double px = (m[0][0] * xs[ix] + m[0][1] * ys[iy] + m[0][2]) * inv_z;
+            double py = (m[1][0] * xs[ix] + m[1][1] * ys[iy] + m[1][2]) * inv_z;
+            if (px < min_x) min_x = px;
+            if (px > max_x) max_x = px;
+            if (py < min_y) min_y = py;
+            if (py > max_y) max_y = py;
+        }
+    }
+    if (!(min_x > -1e8 && max_x < 1e8 && min_y > -1e8 && max_y < 1e8))
+        return false;
+    *ox0 = (int32_t) floor(min_x) - 2;
+    *oy0 = (int32_t) floor(min_y) - 2;
+    *ox1 = (int32_t) ceil(max_x) + 2;
+    *oy1 = (int32_t) ceil(max_y) + 2;
+    return true;
+}
+
+static void apply_viewport_clip_key(ASS_Renderer *render_priv, BitmapHashKey *key,
+                                    ASS_Vector pos, int pad_x, int pad_y)
+{
+    double m[3][3];
+    restore_transform(m, key);
+    const ASS_Rect *cb = &key->outline->cbox;
+    if (cb->x_min > cb->x_max || cb->y_min > cb->y_max)
+        return;
+
+    int32_t lx0, ly0, lx1, ly1;
+    bool finite = project_cbox_screen(cb, m, 64.0, 64.0, &lx0, &ly0, &lx1, &ly1);
+
+    // Viewport in bitmap-local coords (relative to `pos`), snapped to 64px grid
+    int32_t vx0 = floor_align(-pad_x - pos.x, 64);
+    int32_t vy0 = floor_align(-pad_y - pos.y, 64);
+    int32_t vx1 = ceil_align(render_priv->width + pad_x - pos.x, 64);
+    int32_t vy1 = ceil_align(render_priv->height + pad_y - pos.y, 64);
+
+    if (!finite) {
+        // Perspective crossed near plane -> clip to padded viewport to prevent OOM
+        key->clip_min.x = vx0;
+        key->clip_min.y = vy0;
+        key->clip_max.x = vx1;
+        key->clip_max.y = vy1;
+        return;
+    }
+
+    int64_t uw = (int64_t) lx1 - lx0;
+    int64_t uh = (int64_t) ly1 - ly0;
+    if (uw <= 0 || uh <= 0)
+        return;
+    int32_t cx0 = FFMAX(lx0, vx0);
+    int32_t cy0 = FFMAX(ly0, vy0);
+    int32_t cx1 = FFMIN(lx1, vx1);
+    int32_t cy1 = FFMIN(ly1, vy1);
+    if (cx0 >= cx1 || cy0 >= cy1)
+        return;
+
+    int64_t cw = (int64_t) cx1 - cx0;
+    int64_t ch = (int64_t) cy1 - cy0;
+    int64_t unclipped_area = uw * uh;
+    int64_t clipped_area   = cw * ch;
+    int64_t frame_area     = (int64_t) render_priv->width * render_priv->height;
+
+    if (unclipped_area > 256 * 256 &&
+        (unclipped_area > 2 * clipped_area || unclipped_area > frame_area)) {
+        key->clip_min.x = cx0;
+        key->clip_min.y = cy0;
+        key->clip_max.x = cx1;
+        key->clip_max.y = cy1;
+    }
+}
+
 static void
 get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
                  int32_t *leftmost_x,
                  ASS_Vector *pos, ASS_Vector *pos_o,
-                 ASS_DVector *offset, bool first, int flags)
+                 ASS_DVector *offset, bool *has_offset, int flags)
 {
     ASS_Renderer *render_priv = state->renderer;
 
@@ -1619,14 +1854,70 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
     if (info->effect_type == EF_KARAOKE_KF)
         ass_outline_update_min_transformed_x(&info->outline->outline[0], m, leftmost_x);
 
+    // Conservative screen-space padding covering \be, Gaussian \blur support, and \shad
+    int pad_x = 8 + ass_be_padding(info->be) +
+                (info->blur > 0.0 ? (int) ceil(info->blur * state->blur_scale_x * 7.5) + 8 : 0) +
+                ((flags & FILTER_NONZERO_SHADOW) ?
+                    (int) ceil(fabs(info->shadow_x * state->border_scale_x)) + 2 : 0);
+    int pad_y = 8 + ass_be_padding(info->be) +
+                (info->blur > 0.0 ? (int) ceil(info->blur * state->blur_scale_y * 7.5) + 8 : 0) +
+                ((flags & FILTER_NONZERO_SHADOW) ?
+                    (int) ceil(fabs(info->shadow_y * state->border_scale_y)) + 2 : 0);
+
+    bool first = !(*has_offset);
+
+    if (!(flags & FILTER_BORDER_STYLE_3) &&
+        (!(flags & FILTER_NONZERO_BORDER) ||
+         (fabs(tr->scale.x) > 1e-6 && fabs(tr->scale.y) > 1e-6))) {
+        int32_t vx0 = 0, vy0 = 0;
+        int32_t vx1 = render_priv->width, vy1 = render_priv->height;
+        if (!state->clip_mode) {
+            vx0 = FFMINMAX(state->clip_x0, 0, render_priv->width);
+            vy0 = FFMINMAX(state->clip_y0, 0, render_priv->height);
+            vx1 = FFMINMAX(state->clip_x1, 0, render_priv->width);
+            vy1 = FFMINMAX(state->clip_y1, 0, render_priv->height);
+        }
+        bool empty_clip = (vx0 >= vx1 || vy0 >= vy1);
+        bool culled = empty_clip;
+        if (!culled) {
+            double bx_ol = (flags & FILTER_NONZERO_BORDER) ?
+                (64.0 * state->border_scale_x * fabs(info->border_x) /
+                 fabs(tr->scale.x) / render_priv->par_scale_x) : 0.0;
+            double by_ol = (flags & FILTER_NONZERO_BORDER) ?
+                (64.0 * state->border_scale_y * fabs(info->border_y) /
+                 fabs(tr->scale.y)) : 0.0;
+            int32_t sx0, sy0, sx1, sy1;
+            if (project_cbox_screen(&info->outline->cbox, m,
+                                    bx_ol + 128.0, by_ol + 128.0,
+                                    &sx0, &sy0, &sx1, &sy1)) {
+                if (sx1 <= vx0 - pad_x || sy1 <= vy0 - pad_y ||
+                    sx0 >= vx1 + pad_x || sy0 >= vy1 + pad_y)
+                    culled = true;
+            }
+        }
+        if (culled) {
+            if (first && offset && info->outline->outline[0].n_points) {
+                BitmapHashKey tmp_key;
+                tmp_key.outline = info->outline;
+                ASS_Vector tmp_pos;
+                if (quantize_transform(m, &tmp_pos, offset, true, &tmp_key))
+                    *has_offset = true;
+            }
+            return;
+        }
+    }
+
     BitmapHashKey key;
     key.outline = info->outline;
     if (!quantize_transform(m, pos, offset, first, &key))
         return;
 
+    apply_viewport_clip_key(render_priv, &key, *pos, pad_x, pad_y);
     info->bm = ass_cache_get(render_priv->cache.bitmap_cache, &key, state);
     if (!info->bm || !info->bm->buffer)
         info->bm = NULL;
+    else
+        *has_offset = true;
 
     *pos_o = *pos;
 
@@ -1748,12 +2039,16 @@ get_bitmap_glyph(RenderContext *state, GlyphInfo *info,
             !quantize_transform(m, pos_o, offset, false, &key))
         return;
 
+    apply_viewport_clip_key(render_priv, &key, *pos_o, pad_x, pad_y);
     info->bm_o = ass_cache_get(render_priv->cache.bitmap_cache, &key, state);
     if (!info->bm_o || !info->bm_o->buffer) {
         info->bm_o = NULL;
         *pos_o = *pos;
-    } else if (!info->bm)
-        *pos = *pos_o;
+    } else {
+        *has_offset = true;
+        if (!info->bm)
+            *pos = *pos_o;
+    }
 }
 
 static inline size_t outline_size(const ASS_Outline* outline)
@@ -1779,7 +2074,14 @@ size_t ass_bitmap_construct(void *key, void *value, void *priv)
         ass_outline_transform_2d(&outline[1], &k->outline->outline[1], m);
     }
 
-    if (!ass_outline_to_bitmap(state, bm, &outline[0], &outline[1]))
+    bool ok;
+    if (k->clip_max.x > k->clip_min.x && k->clip_max.y > k->clip_min.y)
+        ok = ass_outline_to_bitmap_clipped(state, bm, &outline[0], &outline[1],
+                                           k->clip_min.x, k->clip_min.y,
+                                           k->clip_max.x, k->clip_max.y);
+    else
+        ok = ass_outline_to_bitmap(state, bm, &outline[0], &outline[1]);
+    if (!ok)
         memset(bm, 0, sizeof(*bm));
     ass_outline_free(&outline[0]);
     ass_outline_free(&outline[1]);
@@ -2677,6 +2979,7 @@ static void render_and_combine_glyphs(RenderContext *state,
     unsigned nb_bitmaps = 0;
     size_t nb_refs = 0;
     bool new_run = true;
+    bool has_offset = false;
     CombinedBitmapInfo *combined_info = text_info->combined_bitmaps;
     CombinedBitmapInfo *current_info = NULL;
     ASS_DVector offset;
@@ -2756,6 +3059,7 @@ static void render_and_combine_glyphs(RenderContext *state,
 
                 nb_bitmaps++;
                 new_run = false;
+                has_offset = false;
             }
             assert(current_info);
 
@@ -2763,7 +3067,7 @@ static void render_and_combine_glyphs(RenderContext *state,
             info->pos.x = double_to_d6(device_x + d6_to_double(info->pos.x) * render_priv->par_scale_x);
             info->pos.y = double_to_d6(device_y) + (uint32_t) info->pos.y;
             get_bitmap_glyph(state, info, &current_info->leftmost_x, &pos, &pos_o,
-                             &offset, !current_info->bitmap_count, flags);
+                             &offset, &has_offset, flags);
 
             if (!info->bm && !info->bm_o)
                 continue;
@@ -2987,6 +3291,7 @@ size_t ass_composite_construct(void *key, void *value, void *priv)
                    k->bitmap_count * sizeof(BitmapRef);
     if (batch) {
         assert(batch->n_composites < RUN_BATCH_CAPACITY);
+        memset(value, 0, sizeof(CompositeHashValue));
         batch->composites[batch->n_composites++] = (CompositeJob) {k, value, false};
         return bytes;
     }
@@ -3504,16 +3809,19 @@ ass_render_event(RenderContext *state, ASS_Event *event,
     }
 
     EventCacheKey cache_key = {0};
+    uint64_t style_fp = 0;
+    bool have_cache_key = false;
     bool can_use_cache = !render_priv->glyph_run_callback &&
                          render_priv->cache.composite_max_size >= MEGABYTE;
     if (can_use_cache) {
-        uint64_t style_fp = get_style_fingerprint(render_priv, event->Style);
-        if (style_fp) {
+        style_fp = get_style_fingerprint(render_priv, event->Style);
+        if (!style_fp) {
+            can_use_cache = false;
+        } else if (render_priv->event_cache) {
             compute_event_cache_key(render_priv, event, style_fp, &cache_key);
+            have_cache_key = true;
             if (event_cache_replay(render_priv, event, &cache_key, event_images))
                 return true;
-        } else {
-            can_use_cache = false;
         }
     }
 
@@ -3762,6 +4070,8 @@ ass_render_event(RenderContext *state, ASS_Event *event,
     if (can_use_cache && !batch_deferred &&
         state->event_cache_kind != EVENT_CACHE_NONE &&
         !(state->evt_type & (EVENT_HSCROLL | EVENT_VSCROLL))) {
+        if (!have_cache_key)
+            compute_event_cache_key(render_priv, event, style_fp, &cache_key);
         event_cache_store(render_priv, &cache_key, state, event_images);
     }
 

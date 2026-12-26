@@ -22,6 +22,7 @@
 #include <math.h>
 #include <stdbool.h>
 #include <limits.h>
+#include <string.h>
 
 #include "ass_utils.h"
 #include "ass_drawing.h"
@@ -30,244 +31,119 @@
 #define DRAWING_INITIAL_POINTS 100
 #define DRAWING_INITIAL_SEGMENTS 100
 
-/*
- * \brief Free a list of tokens
- */
-static void drawing_free_tokens(ASS_DrawingToken *token)
+static inline bool fast_str_to_d6(const char **str, int32_t *out)
 {
-    while (token) {
-        ASS_DrawingToken *at = token;
-        token = token->next;
-        free(at);
-    }
-}
-
-static inline bool add_node(ASS_DrawingToken **tail, ASS_TokenType type, ASS_Vector point)
-{
-    assert(tail && *tail);
-
-    ASS_DrawingToken *new_tail = malloc(sizeof(**tail));
-    if (!new_tail)
-        return false;
-    (*tail)->next = new_tail;
-    new_tail->prev = *tail;
-    new_tail->next = NULL;
-    new_tail->type = type;
-    new_tail->point = point;
-    *tail = new_tail;
-    return true;
-}
-
-static inline bool get_point(const char **str, ASS_Vector *point)
-{
-    double x, y;
-    if (!mystrtod((char **) str, &x) || !mystrtod((char **) str, &y))
-        return false;
-    *point = (ASS_Vector) {double_to_d6(x), double_to_d6(y)};
-    return true;
-}
-
-
-/**
- * Parses and advances the string for exactly 3 points.
- * If the string contains fewer than 3 points,
- * any initial matching coordinates are still consumed.
- * If an allocation fails, error will be set to true.
- * \return whether three valid points were added
- */
-static bool add_3_points(const char **str, ASS_DrawingToken **tail, ASS_TokenType type, bool *error)
-{
-    ASS_Vector buf[3];
-
-    if (!*str)
-        return false;
-
-    bool valid = get_point(str, buf + 0);
-    valid = valid && get_point(str, buf + 1);
-    valid = valid && get_point(str, buf + 2);
-
-    if (!valid)
-        return false;
-
-    valid = add_node(tail, type, buf[0]);
-    valid = valid && add_node(tail, type, buf[1]);
-    valid = valid && add_node(tail, type, buf[2]);
-    if (!valid) {
-        *error = true;
-        return false;
-    }
-
-    return true;
-}
-
-/*
- * Parses and advances the string while it matches points.
- * Each set of batch_size points will be turned into tokens and appended to tail.
- * Partial matches (i.e. an insufficient amount of coordinates) are still consumed.
- * If an allocation fails, error will be set to true.
- * \return count of added points
- */
-static size_t add_many_points(const char **str, ASS_DrawingToken **tail,
-                              ASS_TokenType type, size_t batch_size, bool *error)
-{
-    ASS_Vector buf[3];
-    assert(batch_size <= (sizeof(buf) / sizeof(*buf)));
-
-    if (!*str)
-        return 0;
-
-    size_t count_total = 0;
-    size_t count_batch = 0;
-    while (**str) {
-        ASS_Vector point;
-        if (!get_point(str, &point))
-            break;
-        buf[count_batch] = point;
-        count_total++;
-        count_batch++;
-
-        if (count_batch != batch_size)
-            continue;
-
-        for (size_t i = 0; i < count_batch; i++)
-            if (!add_node(tail, type, buf[i])) {
-                *error = true;
-                return count_total - count_batch + i;
-            }
-        count_batch = 0;
-    }
-
-    return count_total - count_batch;
-}
-
-static inline bool add_root_node(ASS_DrawingToken **root, ASS_DrawingToken **tail,
-                                 size_t *points, ASS_Vector point, ASS_TokenType type)
-{
-    *root = *tail = calloc(1, sizeof(ASS_DrawingToken));
-    if (!*root)
-        return false;
-    (*root)->point = point;
-    (*root)->type = type;
-    *points = 1;
-    return true;
-}
-
-/*
- * \brief Tokenize a drawing string into a list of ASS_DrawingToken
- * This also expands points for closing b-splines
- */
-static ASS_DrawingToken *drawing_tokenize(const char *str)
-{
-    const char *p = str;
-    ASS_DrawingToken *root = NULL, *tail = NULL, *spline_start = NULL;
-    size_t points = 0;
-    bool m_seen = false;
-    bool error = false;
-
-    while (p && *p) {
-        char cmd = *p;
+    const char *p = *str;
+    while (*p == ' ' || *p == '\t' || *p == '\n' ||
+           *p == '\r' || *p == '\v' || *p == '\f')
         p++;
-        /* VSFilter compat:
-         * In guliverkli(2) VSFilter all drawings
-         * whose first known (but potentially invalid) command isn't m are rejected.
-         * xy-VSF and MPC-HC ISR later relaxed this (possibly inadvertenly),
-         * such that all known commands but n are ignored if there was no prior node yet.
-         * If an invalid m preceded n, the latter becomes the root node, otherwise
-         * if n comes before any other not-ignored command the entire drawing is rejected.
-         * 'p' is further restricted and ignored unless there are already >= 3 nodes.
-         * This relaxation was a byproduct of a fix for crashing on drawings
-         * containing commands with fewer preceding nodes than expected.
-         */
-        switch (cmd) {
-        case 'm':
-            m_seen = true;
-            if (!root) {
-                ASS_Vector point;
-                if (!get_point(&p, &point))
-                    continue;
-                if (!add_root_node(&root, &tail, &points, point, TOKEN_MOVE))
-                    return NULL;
-            }
-            points += add_many_points(&p, &tail, TOKEN_MOVE, 1, &error);
-            break;
-        case 'n':
-            if (!root) {
-                ASS_Vector point;
-                if (!get_point(&p, &point))
-                    continue;
-                if (!m_seen)
-                    return NULL;
-                if (!add_root_node(&root, &tail, &points, point, TOKEN_MOVE_NC))
-                    return NULL;
-            }
-            points += add_many_points(&p, &tail, TOKEN_MOVE_NC, 1, &error);
-            break;
-        case 'l':
-            if (!root)
-                continue;
-            points += add_many_points(&p, &tail, TOKEN_LINE, 1, &error);
-            break;
-        case 'b':
-            if (!root)
-                continue;
-            points += add_many_points(&p, &tail, TOKEN_CUBIC_BEZIER, 3, &error);
-            break;
-        case 's':
-            if (!root)
-                continue;
-            // Only the initial 3 points are TOKEN_B_SPLINE,
-            // all following ones are TOKEN_EXTEND_SPLINE
-            spline_start = tail;
-            if (!add_3_points(&p, &tail, TOKEN_B_SPLINE, &error)) {
-                spline_start = NULL;
-                break;
-            }
-            points += 3;
-            //-fallthrough
-        case 'p':
-            if (points < 3)
-                continue;
-            points += add_many_points(&p, &tail, TOKEN_EXTEND_SPLINE, 1, &error);
-            break;
-        case 'c':
-            if (!spline_start)
-                continue;
-            // Close b-splines: add the first three points of the b-spline back to the end
-            for (int i = 0; i < 3; i++) {
-                if (!add_node(&tail, TOKEN_EXTEND_SPLINE, spline_start->point)) {
-                    error = true;
-                    break;
-                }
-                spline_start = spline_start->next;
-            }
-            spline_start = NULL;
-            break;
-        default:
-            // Ignore, just search for next valid command
-            break;
-        }
-        if (error)
-            goto fail;
+    const char *start = p;
+
+    bool neg = false;
+    if (*p == '-') {
+        neg = true;
+        p++;
+    } else if (*p == '+') {
+        p++;
     }
 
-    return root;
+    uint32_t iv = 0;
+    int idigits = 0;
+    while ((unsigned) (*p - '0') < 10u) {
+        if (idigits < 7)
+            iv = iv * 10u + (uint32_t) (*p - '0');
+        idigits++;
+        p++;
+    }
+    if (idigits > 0 && idigits <= 7 && *p != '.' && *p != 'e' && *p != 'E') {
+        int32_t v = (int32_t) (iv << 6);
+        *out = neg ? -v : v;
+        *str = p;
+        return true;
+    }
+    if (*p == '.' && idigits <= 7) {
+        const char *dp = p + 1;
+        uint32_t fv = 0;
+        int fdigits = 0;
+        while ((unsigned) (*dp - '0') < 10u) {
+            if (fdigits < 4)
+                fv = fv * 10u + (uint32_t) (*dp - '0');
+            fdigits++;
+            dp++;
+        }
+        if ((idigits + fdigits) > 0 && fdigits <= 4 && *dp != 'e' && *dp != 'E') {
+            uint32_t q;
+            if (fdigits == 1) {
+                static const uint8_t lut1[10] = { 0, 6, 13, 19, 26, 32, 38, 45, 51, 58 };
+                q = lut1[fv];
+            } else if (fdigits == 0) {
+                q = 0;
+            } else {
+                static const uint32_t p10[5] = { 1, 10, 100, 1000, 10000 };
+                static const uint32_t mul[5] = { 0, 0, 42949673u, 4294968u, 429497u };
+                uint32_t denom = p10[fdigits];
+                uint32_t num = fv << 6;
+                q = (uint32_t) (((uint64_t) num * mul[fdigits]) >> 32);
+                uint32_t r = num - q * denom;
+                uint32_t half = denom >> 1;
+                if (r > half || (r == half && (q & 1u)))
+                    q++;
+            }
+            int32_t v = (int32_t) ((iv << 6) + q);
+            *out = neg ? -v : v;
+            *str = dp;
+            return true;
+        }
+    }
 
-fail:
-    drawing_free_tokens(root);
-    return NULL;
+    char *end = NULL;
+    double d = ass_strtod(start, &end);
+    if (end == start)
+        return false;
+    *out = double_to_d6(d);
+    *str = end;
+    return true;
 }
 
-/*
- * \brief Add curve to drawing
- */
-static bool drawing_add_curve(ASS_Outline *outline, ASS_Rect *cbox,
-                              ASS_DrawingToken *token, bool spline, int started)
+static inline bool fast_get_point(const char **str, ASS_Vector *pt)
+{
+    return fast_str_to_d6(str, &pt->x) && fast_str_to_d6(str, &pt->y);
+}
+
+static inline bool outline_reserve(ASS_Outline *ol, size_t extra_pts, size_t extra_segs)
+{
+    if (ol->n_points + extra_pts > ol->max_points) {
+        size_t ns = ol->max_points;
+        do {
+            if (ns > SIZE_MAX / 2)
+                return false;
+            ns *= 2;
+        } while (ns < ol->n_points + extra_pts);
+        if (!ASS_REALLOC_ARRAY(ol->points, ns))
+            return false;
+        ol->max_points = ns;
+    }
+    if (ol->n_segments + extra_segs > ol->max_segments) {
+        size_t ns = ol->max_segments;
+        do {
+            if (ns > SIZE_MAX / 2)
+                return false;
+            ns *= 2;
+        } while (ns < ol->n_segments + extra_segs);
+        if (!ASS_REALLOC_ARRAY(ol->segments, ns))
+            return false;
+        ol->max_segments = ns;
+    }
+    return true;
+}
+
+static inline bool emit_curve(ASS_Outline *ol, ASS_Rect *cbox,
+                              const ASS_Vector src[4], bool spline, bool started)
 {
     ASS_Vector p[4];
-    for (int i = 0; i < 4; ++i) {
-        p[i] = token->point;
+    for (int i = 0; i < 4; i++) {
+        p[i] = src[i];
         rectangle_update(cbox, p[i].x, p[i].y, p[i].x, p[i].y);
-        token = token->next;
     }
 
     if (spline) {
@@ -288,95 +164,198 @@ static bool drawing_add_curve(ASS_Outline *outline, ASS_Rect *cbox,
         p[2].y -= y12;
     }
 
-    return (started || ass_outline_add_point(outline, p[0], 0)) &&
-        ass_outline_add_point(outline, p[1], 0) &&
-        ass_outline_add_point(outline, p[2], 0) &&
-        ass_outline_add_point(outline, p[3], OUTLINE_CUBIC_SPLINE);
+    if (!outline_reserve(ol, 4, 1))
+        return false;
+    if (!started) {
+        if (!vec_in_range(p[0], OUTLINE_MAX))
+            return false;
+        ol->points[ol->n_points++] = p[0];
+    }
+    if (!vec_in_range(p[1], OUTLINE_MAX) ||
+        !vec_in_range(p[2], OUTLINE_MAX) ||
+        !vec_in_range(p[3], OUTLINE_MAX))
+        return false;
+
+    size_t np = ol->n_points;
+    ol->points[np + 0] = p[1];
+    ol->points[np + 1] = p[2];
+    ol->points[np + 2] = p[3];
+    ol->n_points = np + 3;
+    ol->segments[ol->n_segments++] = OUTLINE_CUBIC_SPLINE;
+    return true;
 }
 
 /*
- * Anything produced by our tokenizer is already supposed to fulfill these requirements
- * where relevant, but let's check with an assert in builds without NDEBUG
- */
-static inline void assert_3_forward(ASS_DrawingToken *token)
-{
-    assert(token && token->prev && token->next && token->next->next);
-}
-
-static inline void assert_4_back(ASS_DrawingToken *token)
-{
-    assert(token && token->prev && token->prev->prev && token->prev->prev->prev);
-}
-
-/*
- * \brief Convert token list to outline.  Calls the line and curve evaluators.
+ * \brief Single-pass parser converting drawing commands directly to ASS_Outline.
+ *
+ * Preserves exact VSFilter / libass token semantics (m, n, l, b, s, p, c)
+ * without allocating a per-token linked list.
  */
 bool ass_drawing_parse(ASS_Outline *outline, ASS_Rect *cbox,
                        const char *text, ASS_Library *lib)
 {
-    if (!ass_outline_alloc(outline, DRAWING_INITIAL_POINTS, DRAWING_INITIAL_SEGMENTS))
+    size_t slen = strlen(text);
+    size_t init_pts = slen > 800 ? slen / 10 : DRAWING_INITIAL_POINTS;
+    size_t init_segs = slen > 2400 ? slen / 30 : DRAWING_INITIAL_SEGMENTS;
+    if (!ass_outline_alloc(outline, init_pts, init_segs))
         return false;
     rectangle_reset(cbox);
 
-    ASS_DrawingToken *tokens = drawing_tokenize(text);
-
+    const char *p = text;
+    bool has_root = false;
+    bool m_seen = false;
     bool started = false;
+    bool in_spline = false;
+    size_t n_tokens = 0;
     ASS_Vector pen = {0, 0};
-    ASS_DrawingToken *token = tokens;
-    while (token) {
-        // Draw something according to current command
-        switch (token->type) {
-        case TOKEN_MOVE_NC:
-            pen = token->point;
-            rectangle_update(cbox, pen.x, pen.y, pen.x, pen.y);
-            token = token->next;
-            break;
-        case TOKEN_MOVE:
-            pen = token->point;
-            rectangle_update(cbox, pen.x, pen.y, pen.x, pen.y);
-            if (started) {
-                if (!ass_outline_add_segment(outline, OUTLINE_LINE_SEGMENT))
-                    goto error;
-                ass_outline_close_contour(outline);
-                started = false;
+    ASS_Vector ring[4] = {{0}};
+    ASS_Vector spline_start[3] = {{0}};
+
+#define PUSH_TOK(pt) do { \
+    ring[0] = ring[1]; \
+    ring[1] = ring[2]; \
+    ring[2] = ring[3]; \
+    ring[3] = (pt); \
+    n_tokens++; \
+} while (0)
+
+    while (*p) {
+        char cmd = *p++;
+        /* VSFilter compat:
+         * All known commands except 'n' are ignored before a root node exists.
+         * If 'n' receives a valid point before any 'm' was seen, the entire
+         * drawing is rejected (empty outline). If an invalid 'm' preceded 'n',
+         * 'n' becomes the root node. 'p' requires at least 3 prior nodes.
+         */
+        switch (cmd) {
+        case 'm':
+            m_seen = true;
+            while (*p) {
+                ASS_Vector pt;
+                if (!fast_get_point(&p, &pt))
+                    break;
+                has_root = true;
+                PUSH_TOK(pt);
+                pen = pt;
+                rectangle_update(cbox, pen.x, pen.y, pen.x, pen.y);
+                if (started) {
+                    if (!ass_outline_add_segment(outline, OUTLINE_LINE_SEGMENT))
+                        goto error;
+                    ass_outline_close_contour(outline);
+                    started = false;
+                }
             }
-            token = token->next;
             break;
-        case TOKEN_LINE: {
-            ASS_Vector to = token->point;
-            rectangle_update(cbox, to.x, to.y, to.x, to.y);
-            if (!started && !ass_outline_add_point(outline, pen, 0))
-                goto error;
-            if (!ass_outline_add_point(outline, to, OUTLINE_LINE_SEGMENT))
+        case 'n':
+            if (!has_root) {
+                ASS_Vector pt;
+                if (!fast_get_point(&p, &pt))
+                    continue;
+                if (!m_seen)
+                    goto done;
+                has_root = true;
+                PUSH_TOK(pt);
+                pen = pt;
+                rectangle_update(cbox, pen.x, pen.y, pen.x, pen.y);
+            }
+            while (*p) {
+                ASS_Vector pt;
+                if (!fast_get_point(&p, &pt))
+                    break;
+                PUSH_TOK(pt);
+                pen = pt;
+                rectangle_update(cbox, pen.x, pen.y, pen.x, pen.y);
+            }
+            break;
+        case 'l':
+            if (!has_root)
+                continue;
+            while (*p) {
+                ASS_Vector to;
+                if (!fast_get_point(&p, &to))
+                    break;
+                PUSH_TOK(to);
+                rectangle_update(cbox, to.x, to.y, to.x, to.y);
+                if (!outline_reserve(outline, 2, 1))
+                    goto error;
+                if (!started) {
+                    if (!vec_in_range(pen, OUTLINE_MAX))
+                        goto error;
+                    outline->points[outline->n_points++] = pen;
+                    started = true;
+                }
+                if (!vec_in_range(to, OUTLINE_MAX))
+                    goto error;
+                outline->points[outline->n_points++] = to;
+                outline->segments[outline->n_segments++] = OUTLINE_LINE_SEGMENT;
+            }
+            break;
+        case 'b':
+            if (!has_root)
+                continue;
+            while (*p) {
+                ASS_Vector b[3];
+                if (!fast_get_point(&p, &b[0]) ||
+                    !fast_get_point(&p, &b[1]) ||
+                    !fast_get_point(&p, &b[2]))
+                    break;
+                ASS_Vector cv[4] = { ring[3], b[0], b[1], b[2] };
+                PUSH_TOK(b[0]);
+                PUSH_TOK(b[1]);
+                PUSH_TOK(b[2]);
+                if (!emit_curve(outline, cbox, cv, false, started))
+                    goto error;
+                started = true;
+            }
+            break;
+        case 's': {
+            if (!has_root)
+                continue;
+            ASS_Vector b[3];
+            if (!fast_get_point(&p, &b[0]) ||
+                !fast_get_point(&p, &b[1]) ||
+                !fast_get_point(&p, &b[2])) {
+                in_spline = false;
+                break;
+            }
+            in_spline = true;
+            spline_start[0] = ring[3];
+            spline_start[1] = b[0];
+            spline_start[2] = b[1];
+            ASS_Vector cv[4] = { ring[3], b[0], b[1], b[2] };
+            PUSH_TOK(b[0]);
+            PUSH_TOK(b[1]);
+            PUSH_TOK(b[2]);
+            if (!emit_curve(outline, cbox, cv, true, started))
                 goto error;
             started = true;
-            token = token->next;
+        } //-fallthrough
+        case 'p':
+            if (n_tokens < 3)
+                continue;
+            while (*p) {
+                ASS_Vector pt;
+                if (!fast_get_point(&p, &pt))
+                    break;
+                PUSH_TOK(pt);
+                if (!emit_curve(outline, cbox, ring, true, started))
+                    goto error;
+                started = true;
+            }
             break;
-        }
-        case TOKEN_CUBIC_BEZIER:
-            assert_3_forward(token);
-            if (!drawing_add_curve(outline, cbox, token->prev, false, started))
-                goto error;
-            token = token->next;
-            token = token->next;
-            token = token->next;
-            started = true;
+        case 'c':
+            if (!in_spline)
+                continue;
+            for (int i = 0; i < 3; i++) {
+                ASS_Vector pt = spline_start[i];
+                PUSH_TOK(pt);
+                if (!emit_curve(outline, cbox, ring, true, started))
+                    goto error;
+                started = true;
+            }
+            in_spline = false;
             break;
-        case TOKEN_B_SPLINE:
-            assert_3_forward(token);
-            if (!drawing_add_curve(outline, cbox, token->prev, true, started))
-                goto error;
-            token = token->next;
-            token = token->next;
-            token = token->next;
-            started = true;
-            break;
-        case TOKEN_EXTEND_SPLINE:
-            assert_4_back(token);
-            if (!drawing_add_curve(outline, cbox, token->prev->prev->prev, true, started))
-                goto error;
-            token = token->next;
-            started = true;
+        default:
             break;
         }
     }
@@ -388,16 +367,15 @@ bool ass_drawing_parse(ASS_Outline *outline, ASS_Rect *cbox,
         ass_outline_close_contour(outline);
     }
 
+done:
     if (lib)
         ass_msg(lib, MSGL_V,
                 "Parsed drawing with %zu points and %zu segments",
                 outline->n_points, outline->n_segments);
-
-    drawing_free_tokens(tokens);
     return true;
 
 error:
-    drawing_free_tokens(tokens);
     ass_outline_free(outline);
     return false;
+#undef PUSH_TOK
 }
