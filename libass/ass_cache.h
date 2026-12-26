@@ -30,8 +30,14 @@ typedef uint64_t ass_hashcode;
 
 // cache values
 
+enum {
+    COMPOSITE_BM_SHARED   = 1 << 0,
+    COMPOSITE_BM_S_SHARED = 1 << 1,
+};
+
 typedef struct {
     Bitmap bm, bm_o, bm_s;
+    uint8_t shared_flags;
 } CompositeHashValue;
 
 typedef struct {
@@ -109,6 +115,7 @@ typedef struct
 
 Cache *ass_cache_create(const CacheDesc *desc);
 void *ass_cache_get(Cache *cache, void *key, void *priv);
+void *ass_cache_peek(Cache *cache, void *key);
 void *ass_cache_key(void *value);
 void ass_cache_add_size(void *value, size_t bytes);
 uint64_t ass_cache_item_id(void *value);

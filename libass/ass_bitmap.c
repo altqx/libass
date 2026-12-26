@@ -90,8 +90,22 @@ void ass_synth_blur(const BitmapEngine *engine, BlurContext *ctx, Bitmap *bm,
     uint8_t *buf = bm->buffer;
     if (--be) {
         be_blur_pre(buf, stride, w, h);
+        int pass = 0;
         do {
             ENGINE_CALL(engine, be_blur, buf, stride, w, h, tmp);
+            pass++;
+            if (be > 4 && (pass & 7) == 0) {
+                uint8_t any = 0;
+                for (int32_t y = 0; y < h && !any; y++) {
+                    const uint8_t *row = buf + y * stride;
+                    for (int32_t x = 0; x < w; x++)
+                        any |= row[x];
+                }
+                if (!any) {
+                    ass_blur_free_tmp(ctx, tmp);
+                    return;
+                }
+            }
         } while (--be);
         be_blur_post(buf, stride, w, h);
     }
@@ -141,7 +155,15 @@ bool ass_copy_bitmap(const BitmapEngine *engine, Bitmap *dst, const Bitmap *src)
         return false;
     dst->left = src->left;
     dst->top  = src->top;
-    memcpy(dst->buffer, src->buffer, src->stride * src->h);
+    if (dst->stride == src->stride) {
+        memcpy(dst->buffer, src->buffer, (size_t) src->stride * src->h);
+    } else {
+        for (int32_t y = 0; y < src->h; y++) {
+            memcpy(dst->buffer + y * dst->stride, src->buffer + y * src->stride, src->w);
+            if (dst->stride > src->w)
+                memset(dst->buffer + y * dst->stride + src->w, 0, dst->stride - src->w);
+        }
+    }
     return true;
 }
 
@@ -278,6 +300,10 @@ bool ass_outline_to_bitmap(RenderContext *state, Bitmap *bm,
         ass_free_bitmap(bm);
         return false;
     }
+
+    // Trim trailing tile-aligned zero padding (keeps stride aligned & buffer intact)
+    bm->w = w;
+    bm->h = h;
 
     return true;
 }

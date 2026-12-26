@@ -3389,6 +3389,237 @@ static void test_pr_l3_invariants(void)
     }
 }
 
+
+static void composite_to_rgba(const ASS_Image *img, uint8_t *rgba, int w, int h)
+{
+    memset(rgba, 0, (size_t) w * h * 4);
+    for (; img; img = img->next) {
+        if (img->w <= 0 || img->h <= 0 || !img->bitmap)
+            continue;
+        unsigned r = (img->color >> 24) & 0xFF;
+        unsigned g = (img->color >> 16) & 0xFF;
+        unsigned b = (img->color >>  8) & 0xFF;
+        unsigned a = 255 - (img->color & 0xFF);
+        if (!a)
+            continue;
+        for (int y = 0; y < img->h; y++) {
+            int dy = img->dst_y + y;
+            if (dy < 0 || dy >= h)
+                continue;
+            const uint8_t *src = img->bitmap + (ptrdiff_t) y * img->stride;
+            uint8_t *dst = rgba + ((size_t) dy * w + img->dst_x) * 4;
+            for (int x = 0; x < img->w; x++) {
+                int dx = img->dst_x + x;
+                if (dx < 0 || dx >= w)
+                    continue;
+                unsigned k = (src[x] * a + 127) / 255;
+                if (!k)
+                    continue;
+                uint8_t *p = dst + x * 4;
+                unsigned inv = 255 - k;
+                p[0] = (uint8_t) ((r * k + p[0] * inv + 127) / 255);
+                p[1] = (uint8_t) ((g * k + p[1] * inv + 127) / 255);
+                p[2] = (uint8_t) ((b * k + p[2] * inv + 127) / 255);
+                p[3] = (uint8_t) (k + (p[3] * inv + 127) / 255);
+            }
+        }
+    }
+}
+
+static void test_blur_clip_and_shadow_invariants(void)
+{
+    // 1. Static & \fad \clip / \iclip / BorderStyle=4: event_cache hits,
+    //    detect_change == 0 on static frames, 0-diff parity vs uncached renderer.
+    const char *clip_bs4_script =
+        "[Script Info]\nPlayResX: 640\nPlayResY: 360\nScaledBorderAndShadow: yes\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+        "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+        "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+        "MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Noto Sans,28,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
+        "0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n"
+        "Style: BS4,Noto Sans,28,&H00FFFFFF,&H000000FF,&H00000000,&H60000080,"
+        "0,0,0,0,100,100,0,0,4,2,6,8,10,10,10,1\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,"
+        "{\\an7\\pos(40,40)\\clip(m 30 30 l 220 35 210 90 35 85)}Static vclip\n"
+        "Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,"
+        "{\\an7\\pos(40,120)\\iclip(m 80 110 l 140 110 140 170 80 170)}Static viclip\n"
+        "Dialogue: 0,0:00:00.00,0:00:05.00,BS4,,0,0,0,,"
+        "{\\an7\\pos(40,200)}Static BorderStyle4\n"
+        "Dialogue: 0,0:00:06.00,0:00:10.00,Default,,0,0,0,,"
+        "{\\an7\\pos(40,40)\\fad(1000,1000)\\clip(m 30 30 l 220 35 210 90 35 85)}Fade vclip\n"
+        "Dialogue: 0,0:00:06.00,0:00:10.00,Default,,0,0,0,,"
+        "{\\an7\\pos(40,120)\\fad(1000,1000)\\iclip(m 80 110 l 140 110 140 170 80 170)}Fade viclip\n"
+        "Dialogue: 0,0:00:06.00,0:00:10.00,BS4,,0,0,0,,"
+        "{\\an7\\pos(40,200)\\fad(1000,1000)}Fade BS4\n";
+
+    ASS_Track *ta = parse(clip_bs4_script, strlen(clip_bs4_script));
+    ASS_Track *tb = parse(clip_bs4_script, strlen(clip_bs4_script));
+    ASS_Renderer *ra = new_renderer(library);
+    ASS_Renderer *rb = new_renderer(library);
+    ass_set_cache_limits(rb, 100, 1); // uncached ground truth
+
+    int ca = -1, cb = -1;
+    ASS_Image *ia = ass_render_frame(ra, ta, 1000, &ca);
+    ASS_Image *ib = ass_render_frame(rb, tb, 1000, &cb);
+    CHECK(ia != NULL && same_images(ia, ib), "static vclip/viclip/BS4 frame 1 parity");
+
+    // Repeated static frames must report changed == 0 via SharedBitmapBuf event_cache!
+    for (int f = 0; f < 5; f++) {
+        ia = ass_render_frame(ra, ta, 1000 + f * 33, &ca);
+        ib = ass_render_frame(rb, tb, 1000 + f * 33, &cb);
+        CHECK(ca == 0, "static vclip/viclip/BS4 frame %d changed=%d (expected 0)", f, ca);
+        CHECK(same_images(ia, ib), "static vclip/viclip/BS4 frame %d parity", f);
+    }
+
+    // \fad phase: crossing fade==0 and varying alpha
+    const long long fad_times[] = { 6000, 6500, 7500, 8500, 9500, 7500 };
+    for (size_t i = 0; i < sizeof(fad_times) / sizeof(fad_times[0]); i++) {
+        ia = ass_render_frame(ra, ta, fad_times[i], &ca);
+        ib = ass_render_frame(rb, tb, fad_times[i], &cb);
+        CHECK(same_images(ia, ib), "fad vclip/viclip/BS4 parity at %lld", fad_times[i]);
+    }
+    ass_renderer_done(ra);
+    ass_renderer_done(rb);
+    ass_free_track(ta);
+    ass_free_track(tb);
+
+    // 2. Giant vector \clip / \iclip (partial, solid, empty, partial-solid) in ST & MT
+    const char *giant_clip_script =
+        "[Script Info]\nPlayResX: 1920\nPlayResY: 1080\nScaledBorderAndShadow: yes\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+        "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+        "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+        "MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Noto Sans,42,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
+        "0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        // Giant partial diagonal clip cutting across small text (RAST_WINDOW_BITMAP)
+        "Dialogue: 0,0:00:00.00,0:00:03.00,Default,,0,0,0,,"
+        "{\\an7\\pos(100,100)\\move(100,100,180,100)\\clip(m 0 0 l 1920 0 1920 1080 0 1080 160 120)}Partial giant\n"
+        // Giant solid clip fully enclosing text (RAST_WINDOW_SOLID -> clip_mask_state == 2)
+        "Dialogue: 0,0:00:00.00,0:00:03.00,Default,,0,0,0,,"
+        "{\\an7\\pos(200,200)\\clip(m 0 0 l 1920 0 1920 1080 0 1080)}Solid giant clip\n"
+        // Giant solid iclip fully enclosing text (RAST_WINDOW_SOLID -> cleared!)
+        "Dialogue: 0,0:00:00.00,0:00:03.00,Default,,0,0,0,,"
+        "{\\an7\\pos(200,300)\\iclip(m 0 0 l 1920 0 1920 1080 0 1080)}Solid giant iclip\n"
+        // Giant empty clip completely missing text (RAST_WINDOW_EMPTY / disjoint)
+        "Dialogue: 0,0:00:00.00,0:00:03.00,Default,,0,0,0,,"
+        "{\\an7\\pos(100,400)\\clip(m 1000 0 l 1920 0 1920 1080 1000 1080)}Empty giant clip\n"
+        // Giant partial-solid clip covering half of text bbox solidly
+        "Dialogue: 0,0:00:00.00,0:00:03.00,Default,,0,0,0,,"
+        "{\\an7\\pos(100,500)\\move(100,500,150,500)\\clip(m 180 0 l 1920 0 1920 1080 180 1080)}Half solid clip\n"
+        // Giant iclip partially overlapping text
+        "Dialogue: 0,0:00:00.00,0:00:03.00,Default,,0,0,0,,"
+        "{\\an7\\pos(100,600)\\move(100,600,140,600)\\iclip(m 160 0 l 1920 0 1920 1080 160 1080)}Half solid iclip\n";
+
+    ASS_Track *t_st = parse(giant_clip_script, strlen(giant_clip_script));
+    ASS_Track *t_mt = parse(giant_clip_script, strlen(giant_clip_script));
+    ASS_Renderer *r_st = new_renderer(library);
+    ASS_Renderer *r_mt = new_renderer(library);
+    ass_set_frame_size(r_st, 640, 360);
+    ass_set_storage_size(r_st, 640, 360);
+    ass_set_frame_size(r_mt, 640, 360);
+    ass_set_storage_size(r_mt, 640, 360);
+    DispatchProbe dp = {0};
+    ass_set_frame_dispatch(r_mt, reverse_dispatch, &dp);
+
+    uint8_t *rgba_a = xmalloc(640 * 360 * 4);
+    uint8_t *rgba_b = xmalloc(640 * 360 * 4);
+    const long long gt[] = { 100, 100, 100, 500, 1200, 2500 };
+    for (size_t i = 0; i < sizeof(gt) / sizeof(gt[0]); i++) {
+        int cst = -1, cmt = -1;
+        ASS_Image *ist = ass_render_frame(r_st, t_st, gt[i], &cst);
+        ASS_Image *imt = ass_render_frame(r_mt, t_mt, gt[i], &cmt);
+        composite_to_rgba(ist, rgba_a, 640, 360);
+        composite_to_rgba(imt, rgba_b, 640, 360);
+        CHECK(memcmp(rgba_a, rgba_b, 640 * 360 * 4) == 0,
+              "giant clip ST vs MT canvas parity at %lld", gt[i]);
+        // Frame 0 in MT defers composites to batch, so event_cache warms on frame 1;
+        // by frame 2 (second repeat at t=100) MT must match ST detect_change == 0.
+        if (i != 1) {
+            CHECK(cst == cmt, "giant clip ST vs MT detect_change (%d vs %d) at %lld",
+                  cst, cmt, gt[i]);
+        }
+    }
+    ass_renderer_done(r_st);
+    ass_renderer_done(r_mt);
+    ass_free_track(t_st);
+    ass_free_track(t_mt);
+
+    // 3. BorderStyle=3 rect blur, \p1 solid rect & notched rect blur, tiny \blur0.5,
+    //    large \blur30 & \blur80, unshifted & fractional shadows, and \be127 early exit.
+    const char *blur_shadow_script =
+        "[Script Info]\nPlayResX: 640\nPlayResY: 360\nScaledBorderAndShadow: yes\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+        "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+        "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+        "MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Noto Sans,28,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
+        "0,0,0,0,100,100,0,0,1,2,4,2,10,10,10,1\n"
+        "Style: Box3,Noto Sans,28,&H00FFFFFF,&H000000FF,&H40000000,&H80000000,"
+        "0,0,0,0,100,100,0,0,3,8,0,2,10,10,10,1\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        // BorderStyle=3 blurred box (rank-1 solid rect path)
+        "Dialogue: 0,0:00:00.00,0:00:02.00,Box3,,0,0,0,,{\\an7\\pos(20.5,20.5)\\blur10}Blurred Box3 Plate\n"
+        // \p1 solid rect & notched rect (notched MUST reject rank-1!)
+        "Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,"
+        "{\\an7\\pos(300,20)\\bord0\\shad0\\blur12\\p1}m 0 0 l 120 0 120 80 0 80{\\p0}\n"
+        "Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,"
+        "{\\an7\\pos(460,20)\\bord0\\shad0\\blur8\\p1}m 0 0 l 100 0 100 60 60 60 60 90 0 90{\\p0}\n"
+        // Tiny \blur0.5 on both normal text and 1px-wide glyph (exercises small_blur2_direct_wasm w<=4!)
+        "Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\an7\\pos(20,120)\\blur0.5}Tiny blur i . |\n"
+        "Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\an7\\pos(220,120)\\bord0\\shad0\\blur0.5\\p1}m 0 0 l 1 0 1 10 0 10{\\p0}\n"
+        // Large \blur30 and \blur80
+        "Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\an7\\pos(20,180)\\blur30}Large blur 30\n"
+        "Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\an7\\pos(260,180)\\blur80}Huge blur 80\n"
+        // Unshifted integer shadow (zero-copy bm_s alias), fractional shadow, transparent fill-in-border/shadow
+        "Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\an7\\pos(20,250)\\bord2\\xshad4\\yshad4\\blur3}Int shadow\n"
+        "Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\an7\\pos(180,250)\\bord2\\xshad3.5\\yshad-1.75\\blur3}Frac shadow\n"
+        "Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\an7\\pos(340,250)\\bord0\\xshad4\\yshad4}NoBord IntShad\n"
+        "Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\an7\\pos(490,250)\\1a&H80&\\3a&H80&\\4a&H00&\\bord2\\shad4}Alpha fix\n"
+        // \be127 early all-zero exit (small dot decays to 0) + large solid rect stays non-zero
+        "Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\an7\\pos(20,310)\\bord0\\shad0\\be127}. .\n"
+        "Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\an7\\pos(120,300)\\bord0\\shad0\\be127\\p1}m 0 0 l 80 0 80 40 0 40{\\p0}\n";
+
+    ASS_Track *t1 = parse(blur_shadow_script, strlen(blur_shadow_script));
+    ASS_Track *t2 = parse(blur_shadow_script, strlen(blur_shadow_script));
+    ASS_Renderer *r1 = new_renderer(library);
+    ASS_Renderer *r2 = new_renderer(library);
+    ass_set_cache_limits(r2, 100, 1);
+    DispatchProbe dp2 = {0};
+    ass_set_frame_dispatch(r2, reverse_dispatch, &dp2);
+
+    ASS_Image *i1 = ass_render_frame(r1, t1, 500, NULL);
+    ASS_Image *i2 = ass_render_frame(r2, t2, 500, NULL);
+    CHECK(i1 != NULL && i2 != NULL, "blur/shadow/be127 produced images");
+    composite_to_rgba(i1, rgba_a, 640, 360);
+    composite_to_rgba(i2, rgba_b, 640, 360);
+    CHECK(memcmp(rgba_a, rgba_b, 640 * 360 * 4) == 0,
+          "blur/shadow/be127 ST cached vs MT uncached parity");
+
+    // Second render + forced cache cut/teardown to exercise shared_flags destruction under ASan!
+    int c1 = -1;
+    i1 = ass_render_frame(r1, t1, 600, &c1);
+    CHECK(c1 == 0, "blur/shadow/be127 static frame changed=%d (expected 0)", c1);
+    ass_set_cache_limits(r1, 1, 1);
+    ass_render_frame(r1, t1, 700, NULL);
+
+    free(rgba_a);
+    free(rgba_b);
+    ass_renderer_done(r1);
+    ass_renderer_done(r2);
+    ass_free_track(t1);
+    ass_free_track(t2);
+}
+
 int main(int argc, char *argv[])
 {
     if (argc > 1)
@@ -3426,6 +3657,7 @@ int main(int argc, char *argv[])
     test_mt_evcache_and_parallel_raster_iclip();
     test_culling_drawing_and_tags_cache();
     test_pr_l3_invariants();
+    test_blur_clip_and_shadow_invariants();
 
     
 

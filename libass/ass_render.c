@@ -252,15 +252,47 @@ void ass_renderer_done(ASS_Renderer *render_priv)
     free(render_priv);
 }
 
+static inline void shared_buf_inc(SharedBitmapBuf *sb)
+{
+    if (sb)
+        sb->ref_count++;
+}
+
+static inline void shared_buf_dec(SharedBitmapBuf *sb)
+{
+    if (sb && --sb->ref_count == 0) {
+        ass_aligned_free(sb->data);
+        free(sb);
+    }
+}
+
+static SharedBitmapBuf *shared_buf_adopt(ASS_ImagePriv *ip)
+{
+    if (ip->shared_buf)
+        return ip->shared_buf;
+    if (!ip->buffer)
+        return NULL;
+    SharedBitmapBuf *sb = malloc(sizeof(*sb));
+    if (!sb)
+        return NULL;
+    sb->ref_count = 1;
+    sb->data = ip->buffer;
+    sb->bytes = (size_t) ip->result.stride * (size_t) FFMAX(ip->result.h, 0);
+    ip->shared_buf = sb;
+    ip->buffer = NULL;
+    return sb;
+}
+
 /**
  * \brief Create a new ASS_Image
  * Parameters are the same as ASS_Image fields.
  */
-static ASS_Image *my_draw_bitmap(ASS_Renderer *render_priv,
-                                 unsigned char *bitmap, int bitmap_w,
-                                 int bitmap_h, int stride, int dst_x,
-                                 int dst_y, uint32_t color, unsigned type,
-                                 CompositeHashValue *source)
+static ASS_Image *my_draw_bitmap_shared(ASS_Renderer *render_priv,
+                                        unsigned char *bitmap, int bitmap_w,
+                                        int bitmap_h, int stride, int dst_x,
+                                        int dst_y, uint32_t color, unsigned type,
+                                        CompositeHashValue *source,
+                                        SharedBitmapBuf *shared_buf)
 {
     ASS_ImagePriv *img = render_priv->image_pool;
     if (img) {
@@ -269,7 +301,7 @@ static ASS_Image *my_draw_bitmap(ASS_Renderer *render_priv,
     } else
         img = malloc(sizeof(ASS_ImagePriv));
     if (!img) {
-        if (!source)
+        if (!source && !shared_buf)
             ass_aligned_free(bitmap);
         return NULL;
     }
@@ -286,11 +318,24 @@ static ASS_Image *my_draw_bitmap(ASS_Renderer *render_priv,
 
     img->source = source;
     ass_cache_inc_ref(source);
-    img->buffer = source ? NULL : bitmap;
+    img->shared_buf = shared_buf;
+    shared_buf_inc(shared_buf);
+    img->buffer = (source || shared_buf) ? NULL : bitmap;
     img->ref_count = 0;
     img->composite_id = 0;
 
     return &img->result;
+}
+
+static ASS_Image *my_draw_bitmap(ASS_Renderer *render_priv,
+                                 unsigned char *bitmap, int bitmap_w,
+                                 int bitmap_h, int stride, int dst_x,
+                                 int dst_y, uint32_t color, unsigned type,
+                                 CompositeHashValue *source)
+{
+    return my_draw_bitmap_shared(render_priv, bitmap, bitmap_w, bitmap_h,
+                                 stride, dst_x, dst_y, color, type,
+                                 source, NULL);
 }
 
 /**
@@ -368,6 +413,11 @@ typedef struct {
     int clip_x0, clip_y0, clip_x1, clip_y1;
     int clip_mode, clip_drawing_mode, border_style;
     Bitmap *mask;
+    Bitmap tight_mask;
+    BitmapHashKey clip_key;
+    int clip_mask_state; // 0=normal/none, 1=all_empty, 2=all_solid
+    bool owns_tight_mask;
+    bool has_deferred_clip;
     ASS_Vector pos;
 } ImageContext;
 
@@ -796,6 +846,7 @@ enum {
     RUN_BATCH_CAPACITY = 512,
     BITMAP_BATCH_CAPACITY = 2048,
     CLIP_BATCH_CAPACITY = 256,
+    DEFERRED_MASK_CAPACITY = 512,
     COMPOSITE_WORKERS = 8,
     CLIP_REUSE_LOOKAHEAD = 8,
     CLIP_PARALLEL_MIN_PIXELS = 64 * 1024
@@ -808,7 +859,8 @@ typedef struct frame_batch {
     unsigned n_clips;
     size_t clip_pixels;
     ClipJob clips[CLIP_BATCH_CAPACITY];
-    ASS_Image *previous;
+    unsigned n_deferred_masks;
+    uint8_t *deferred_masks[DEFERRED_MASK_CAPACITY];
     unsigned n_composites, n_composite_chunks, n_runs, n_events;
     CompositeJob composites[RUN_BATCH_CAPACITY];
     CombinedBitmapInfo runs[RUN_BATCH_CAPACITY];
@@ -825,6 +877,8 @@ static void frame_batch_done(FrameBatch *batch)
 {
     if (!batch)
         return;
+    for (unsigned i = 0; i < batch->n_deferred_masks; i++)
+        ass_aligned_free(batch->deferred_masks[i]);
     for (unsigned i = 0; i < COMPOSITE_WORKERS; i++)
         ass_blur_context_done(&batch->blurs[i]);
     for (unsigned i = 0; i < batch->rasterizers_inited; i++)
@@ -885,18 +939,172 @@ static void run_clip(void *data, unsigned index)
 
 static void flush_clips(FrameBatch *batch)
 {
-    if (!batch || !batch->n_clips)
+    if (!batch)
         return;
-    if (batch->n_clips == 1 || batch->clip_pixels < CLIP_PARALLEL_MIN_PIXELS ||
-        batch->dispatch(batch->opaque, run_clip, batch, batch->n_clips)) {
-        for (unsigned i = 0; i < batch->n_clips; i++)
-            run_clip(batch, i);
+    if (batch->n_clips) {
+        if (batch->n_clips == 1 || batch->clip_pixels < CLIP_PARALLEL_MIN_PIXELS ||
+            batch->dispatch(batch->opaque, run_clip, batch, batch->n_clips)) {
+            for (unsigned i = 0; i < batch->n_clips; i++)
+                run_clip(batch, i);
+        }
+        batch->n_clips = 0;
+        batch->clip_pixels = 0;
     }
-    batch->n_clips = 0;
-    batch->clip_pixels = 0;
+    for (unsigned i = 0; i < batch->n_deferred_masks; i++)
+        ass_aligned_free(batch->deferred_masks[i]);
+    batch->n_deferred_masks = 0;
 }
 
-static double restore_blur(int qblur);
+static void compute_event_bitmaps_bbox(const ImageContext *context,
+                                       int *ux0, int *uy0, int *ux1, int *uy1)
+{
+    ASS_Renderer *render_priv = context->renderer;
+    int x0 = INT_MAX, y0 = INT_MAX, x1 = INT_MIN, y1 = INT_MIN;
+    for (unsigned i = 0; i < context->n_bitmaps; i++) {
+        const CombinedBitmapInfo *info = &context->bitmaps[i];
+        if (!info->image)
+            continue;
+        const Bitmap *bms[3] = {
+            &info->image->bm, &info->image->bm_o,
+            context->border_style == 4 ? NULL : &info->image->bm_s
+        };
+        for (int k = 0; k < 3; k++) {
+            const Bitmap *bm = bms[k];
+            if (!bm || !bm->buffer || bm->w <= 0 || bm->h <= 0)
+                continue;
+            int bx0 = info->x + bm->left;
+            int by0 = info->y + bm->top;
+            int bx1 = bx0 + bm->w;
+            int by1 = by0 + bm->h;
+            if (bx0 < x0) x0 = bx0;
+            if (by0 < y0) y0 = by0;
+            if (bx1 > x1) x1 = bx1;
+            if (by1 > y1) y1 = by1;
+        }
+    }
+    if (x0 >= x1 || y0 >= y1) {
+        *ux0 = *uy0 = *ux1 = *uy1 = 0;
+        return;
+    }
+    int sx0 = 0, sy0 = 0, sx1 = render_priv->width, sy1 = render_priv->height;
+    if (!context->clip_mode) {
+        sx0 = FFMAX(sx0, context->clip_x0);
+        sy0 = FFMAX(sy0, context->clip_y0);
+        sx1 = FFMIN(sx1, context->clip_x1);
+        sy1 = FFMIN(sy1, context->clip_y1);
+    }
+    *ux0 = FFMAX(x0, sx0);
+    *uy0 = FFMAX(y0, sy0);
+    *ux1 = FFMIN(x1, sx1);
+    *uy1 = FFMIN(y1, sy1);
+}
+
+static void resolve_vector_clip(RenderContext *state, ImageContext *context,
+                                BitmapHashKey *key, ASS_Vector pos)
+{
+    ASS_Renderer *render_priv = state->renderer;
+
+    // 1. O(1) hit if already cached in bitmap_cache (e.g. reused static clip)
+    Bitmap *cached = ass_cache_peek(render_priv->cache.bitmap_cache, key);
+    if (cached) {
+        context->mask = cached;
+        context->pos = pos;
+        return;
+    }
+
+    // 2. Tight event-union window rasterization when full clip bbox is much larger
+    //    than the event's visible bitmaps.
+    int ux0, uy0, ux1, uy1;
+    compute_event_bitmaps_bbox(context, &ux0, &uy0, &ux1, &uy1);
+    if (ux0 >= ux1 || uy0 >= uy1) {
+        context->clip_mask_state = 1; // all empty
+        return;
+    }
+
+    const ASS_Rect *cb = &key->outline->cbox;
+    if (cb->x_min > cb->x_max || cb->y_min > cb->y_max) {
+        context->clip_mask_state = 1;
+        return;
+    }
+
+    double tm[3][3];
+    restore_transform(tm, key);
+    double ax0 = cb->x_min * tm[0][0] + tm[0][2];
+    double ax1 = cb->x_max * tm[0][0] + tm[0][2];
+    double ay0 = cb->y_min * tm[1][1] + tm[1][2];
+    double ay1 = cb->y_max * tm[1][1] + tm[1][2];
+    double tx_min = FFMIN(ax0, ax1), tx_max = FFMAX(ax0, ax1);
+    double ty_min = FFMIN(ay0, ay1), ty_max = FFMAX(ay0, ay1);
+
+    if (tx_min > -1e9 && tx_max < 1e9 && ty_min > -1e9 && ty_max < 1e9) {
+        int64_t cx0_64 = (int64_t) pos.x + (((int32_t) floor(tx_min) - 1) >> 6);
+        int64_t cy0_64 = (int64_t) pos.y + (((int32_t) floor(ty_min) - 1) >> 6);
+        int64_t cx1_64 = (int64_t) pos.x + (((int32_t) ceil(tx_max) + 127) >> 6);
+        int64_t cy1_64 = (int64_t) pos.y + (((int32_t) ceil(ty_max) + 127) >> 6);
+
+        int64_t ix0_64 = FFMAX((int64_t) ux0, cx0_64);
+        int64_t iy0_64 = FFMAX((int64_t) uy0, cy0_64);
+        int64_t ix1_64 = FFMIN((int64_t) ux1, cx1_64);
+        int64_t iy1_64 = FFMIN((int64_t) uy1, cy1_64);
+        if (ix0_64 >= ix1_64 || iy0_64 >= iy1_64) {
+            context->clip_mask_state = 1; // clip doesn't overlap event bitmaps
+            return;
+        }
+        int ix0 = (int) ix0_64, iy0 = (int) iy0_64;
+        int ix1 = (int) ix1_64, iy1 = (int) iy1_64;
+
+        uint64_t full_area = (uint64_t) (cx1_64 - cx0_64) * (uint64_t) (cy1_64 - cy0_64);
+        uint64_t tight_area = (uint64_t) (ix1 - ix0) * (uint64_t) (iy1 - iy0);
+        if (full_area > 32768 && full_area > 2 * tight_area) {
+            ASS_Outline ol[2] = {0};
+            bool tok = ass_outline_transform_2d(&ol[0], &key->outline->outline[0], tm) &&
+                       ass_outline_transform_2d(&ol[1], &key->outline->outline[1], tm);
+            RasterizerData *rst = &state->rasterizer;
+            bool ok = tok &&
+                      ass_rasterizer_set_outline(rst, &ol[0], false) &&
+                      (!ol[1].n_points || ass_rasterizer_set_outline(rst, &ol[1], true));
+            ass_outline_free(&ol[0]);
+            ass_outline_free(&ol[1]);
+            if (ok) {
+                int res = ass_rasterizer_fill_window(&render_priv->engine, rst,
+                                                     &context->tight_mask,
+                                                     ix0 - pos.x, iy0 - pos.y,
+                                                     ix1 - ix0, iy1 - iy0);
+                if (res == RAST_WINDOW_EMPTY) {
+                    context->clip_mask_state = 1;
+                    return;
+                }
+                if (res == RAST_WINDOW_SOLID) {
+                    if (ix0 <= ux0 && iy0 <= uy0 && ix1 >= ux1 && iy1 >= uy1) {
+                        context->clip_mask_state = 2;
+                        return;
+                    }
+                    if (ass_alloc_bitmap(&render_priv->engine, &context->tight_mask,
+                                         ix1 - ix0, iy1 - iy0, false)) {
+                        memset(context->tight_mask.buffer, 255,
+                               (size_t) context->tight_mask.stride * (size_t) (iy1 - iy0));
+                        context->tight_mask.left = ix0 - pos.x;
+                        context->tight_mask.top  = iy0 - pos.y;
+                        context->mask = &context->tight_mask;
+                        context->owns_tight_mask = true;
+                        context->pos = pos;
+                        return;
+                    }
+                }
+                if (res == RAST_WINDOW_BITMAP) {
+                    context->mask = &context->tight_mask;
+                    context->owns_tight_mask = true;
+                    context->pos = pos;
+                    return;
+                }
+            }
+        }
+    }
+
+    context->mask = ass_cache_get(render_priv->cache.bitmap_cache, key, state);
+    context->pos = pos;
+}
+
 int ass_be_padding(int be);
 
 static inline int32_t floor_align(int32_t v, int32_t align)
@@ -909,79 +1117,13 @@ static inline int32_t ceil_align(int32_t v, int32_t align)
     return floor_align(v + align - 1, align);
 }
 
-static void prepare_vector_clip(RenderContext *state, ImageContext *context)
+static void prepare_vector_clip(RenderContext *state, ImageContext *context,
+                                bool defer_raster)
 {
     if (!state->clip_drawing_text.str)
         return;
 
     ASS_Renderer *render_priv = state->renderer;
-    FrameBatch *batch = render_priv->batch;
-
-    // Compute target bbox of all visible event bitmaps intersected with screen
-    ASS_Rect target;
-    rectangle_reset(&target);
-    for (unsigned i = 0; i < context->n_bitmaps; i++) {
-        CombinedBitmapInfo *bi = &context->bitmaps[i];
-        CompositeHashValue *img = bi->image;
-        if (!img)
-            continue;
-        if (img->bm.buffer || img->bm_o.buffer || img->bm_s.buffer) {
-            if (img->bm.buffer)
-                rectangle_update(&target,
-                                 bi->x + img->bm.left, bi->y + img->bm.top,
-                                 bi->x + img->bm.left + img->bm.w,
-                                 bi->y + img->bm.top + img->bm.h);
-            if (img->bm_o.buffer)
-                rectangle_update(&target,
-                                 bi->x + img->bm_o.left, bi->y + img->bm_o.top,
-                                 bi->x + img->bm_o.left + img->bm_o.w,
-                                 bi->y + img->bm_o.top + img->bm_o.h);
-            if (img->bm_s.buffer)
-                rectangle_update(&target,
-                                 bi->x + img->bm_s.left, bi->y + img->bm_s.top,
-                                 bi->x + img->bm_s.left + img->bm_s.w,
-                                 bi->y + img->bm_s.top + img->bm_s.h);
-        } else if (batch && batch->n_composites > 0 && bi->bitmap_count > 0) {
-            // Deferred composite in FrameBatch: compute conservative bounds from bitmap_refs
-            int bord = ass_be_padding(bi->filter.be);
-            double r2x = restore_blur(bi->filter.blur_x);
-            double r2y = restore_blur(bi->filter.blur_y);
-            int bpad_x = bord + (r2x > 0.001 ? (int) ceil(sqrt(r2x) * 8.5) + 8 : 0);
-            int bpad_y = bord + (r2y > 0.001 ? (int) ceil(sqrt(r2y) * 8.5) + 8 : 0);
-            int sh_min_x = 0, sh_max_x = 0, sh_min_y = 0, sh_max_y = 0;
-            if (bi->filter.flags & FILTER_NONZERO_SHADOW) {
-                int sx = bi->filter.shadow.x >> 6;
-                int sy = bi->filter.shadow.y >> 6;
-                sh_min_x = FFMIN(0, sx - 1);
-                sh_max_x = FFMAX(0, sx + 1);
-                sh_min_y = FFMIN(0, sy - 1);
-                sh_max_y = FFMAX(0, sy + 1);
-            }
-            const BitmapRef *refs = state->text_info.bitmap_refs + bi->first_bitmap;
-            for (int j = 0; j < bi->bitmap_count; j++) {
-                if (refs[j].bm) {
-                    int x0 = bi->x + refs[j].pos.x + refs[j].bm->left - bpad_x + sh_min_x;
-                    int y0 = bi->y + refs[j].pos.y + refs[j].bm->top  - bpad_y + sh_min_y;
-                    int x1 = bi->x + refs[j].pos.x + refs[j].bm->left + refs[j].bm->w + bpad_x + sh_max_x;
-                    int y1 = bi->y + refs[j].pos.y + refs[j].bm->top  + refs[j].bm->h + bpad_y + sh_max_y;
-                    rectangle_update(&target, x0, y0, x1, y1);
-                }
-                if (refs[j].bm_o) {
-                    int x0 = bi->x + refs[j].pos_o.x + refs[j].bm_o->left - bpad_x + sh_min_x;
-                    int y0 = bi->y + refs[j].pos_o.y + refs[j].bm_o->top  - bpad_y + sh_min_y;
-                    int x1 = bi->x + refs[j].pos_o.x + refs[j].bm_o->left + refs[j].bm_o->w + bpad_x + sh_max_x;
-                    int y1 = bi->y + refs[j].pos_o.y + refs[j].bm_o->top  + refs[j].bm_o->h + bpad_y + sh_max_y;
-                    rectangle_update(&target, x0, y0, x1, y1);
-                }
-            }
-        }
-    }
-    target.x_min = FFMAX(target.x_min, 0);
-    target.y_min = FFMAX(target.y_min, 0);
-    target.x_max = FFMIN(target.x_max, render_priv->width);
-    target.y_max = FFMIN(target.y_max, render_priv->height);
-    if (target.x_min >= target.x_max || target.y_min >= target.y_max)
-        return;
 
     double m[3][3] = {{0}};
     int32_t scale_base = lshiftwrapi(1, state->clip_drawing_scale - 1);
@@ -1003,68 +1145,36 @@ static void prepare_vector_clip(RenderContext *state, ImageContext *context)
         ol_key.u.drawing.text = state->clip_drawing_text;
         key.outline = ass_cache_get(render_priv->cache.outline_cache, &ol_key, render_priv);
     }
-    if (!key.outline || !key.outline->valid)
+    if (!key.outline || !key.outline->valid ||
+            !quantize_transform(m, &pos, NULL, true, &key, NULL, NULL))
         return;
 
-    const ASS_Rect *cb = &key.outline->cbox;
-    if (cb->x_min > cb->x_max || cb->y_min > cb->y_max) {
-        if (!state->clip_drawing_mode)
-            context->n_bitmaps = 0;
+    // Fast path: if already in bitmap_cache, bind immediately even for deferred MT events.
+    Bitmap *cached = ass_cache_peek(render_priv->cache.bitmap_cache, &key);
+    if (cached) {
+        context->mask = cached;
+        context->pos = pos;
         return;
     }
 
-    double dclx0 = (cb->x_min * m[0][0] + m[0][2]) / 64.0;
-    double dcly0 = (cb->y_min * m[1][1] + m[1][2]) / 64.0;
-    double dclx1 = (cb->x_max * m[0][0] + m[0][2]) / 64.0;
-    double dcly1 = (cb->y_max * m[1][1] + m[1][2]) / 64.0;
-    bool finite_clip = dclx0 > -1e8 && dclx1 < 1e8 && dcly0 > -1e8 && dcly1 < 1e8;
-
-    int32_t clx0 = 0, cly0 = 0, clx1 = 0, cly1 = 0;
-    int32_t ix0 = target.x_min, iy0 = target.y_min;
-    int32_t ix1 = target.x_max, iy1 = target.y_max;
-    if (finite_clip) {
-        clx0 = (int32_t) floor(dclx0) - 2;
-        cly0 = (int32_t) floor(dcly0) - 2;
-        clx1 = (int32_t) ceil(dclx1) + 2;
-        cly1 = (int32_t) ceil(dcly1) + 2;
-
-        ix0 = FFMAX(clx0, target.x_min);
-        iy0 = FFMAX(cly0, target.y_min);
-        ix1 = FFMIN(clx1, target.x_max);
-        iy1 = FFMIN(cly1, target.y_max);
-
-        if (ix0 >= ix1 || iy0 >= iy1) {
-            if (!state->clip_drawing_mode)
-                context->n_bitmaps = 0;
-            return;
-        }
-    }
-
-    if (!quantize_transform(m, &pos, NULL, true, &key, NULL, NULL))
+    if (defer_raster) {
+        // Composites haven't been built yet; defer tight-window rasterization to flush_events.
+        ass_cache_inc_ref(key.outline);
+        context->clip_key = key;
+        context->pos = pos;
+        context->has_deferred_clip = true;
         return;
-
-    // Rasterize only the 64px-snapped overlap window when the clip bbox is much
-    // larger than the actual subtitle target region (or non-finite).
-    bool use_window = !finite_clip;
-    if (finite_clip) {
-        int64_t clip_area = (int64_t) (clx1 - clx0) * (int64_t) (cly1 - cly0);
-        int64_t target_area = (int64_t) (ix1 - ix0) * (int64_t) (iy1 - iy0);
-        if (clip_area > 2 * target_area && clip_area > 128 * 128)
-            use_window = true;
-    }
-    if (use_window) {
-        key.clip_min.x = floor_align(ix0, 64) - pos.x;
-        key.clip_min.y = floor_align(iy0, 64) - pos.y;
-        key.clip_max.x = ceil_align(ix1, 64) - pos.x;
-        key.clip_max.y = ceil_align(iy1, 64) - pos.y;
     }
 
-    context->mask = ass_cache_get(render_priv->cache.bitmap_cache, &key, state);
-    context->pos = pos;
+    resolve_vector_clip(state, context, &key, pos);
 }
 
-static uint8_t *reuse_clip(FrameBatch *batch, ASS_ImagePriv *img, Bitmap *bitmap,
-                           const uint8_t *src, const uint8_t *mask, int w, int h)
+static SharedBitmapBuf *reuse_clip(ASS_Renderer *render_priv, ASS_ImagePriv *img,
+                                   Bitmap *bitmap, uint8_t clip_mode,
+                                   const uint8_t *src, const uint8_t *mask,
+                                   int res_w, int res_h, int res_stride,
+                                   int clip_atop, int clip_aleft,
+                                   int clip_w, int clip_h)
 {
     if (!img->source || !bitmap)
         return NULL;
@@ -1072,8 +1182,13 @@ static uint8_t *reuse_clip(FrameBatch *batch, ASS_ImagePriv *img, Bitmap *bitmap
     img->mask_id = ass_cache_item_id(bitmap);
     img->source_pixels = (uintptr_t) src;
     img->mask_pixels = (uintptr_t) mask;
+    img->clip_mode = clip_mode;
+    img->clip_atop = clip_atop;
+    img->clip_aleft = clip_aleft;
+    img->clip_w = clip_w;
+    img->clip_h = clip_h;
 
-    ASS_Image *cur = batch->previous;
+    ASS_Image *cur = render_priv->prev_clip_cursor;
     unsigned seen = 0;
     while (cur && seen < CLIP_REUSE_LOOKAHEAD) {
         ASS_ImagePriv *old = (ASS_ImagePriv *) cur;
@@ -1081,31 +1196,55 @@ static uint8_t *reuse_clip(FrameBatch *batch, ASS_ImagePriv *img, Bitmap *bitmap
         if (!old->composite_id)
             continue;
         if (!seen)
-            batch->previous = &old->result;
+            render_priv->prev_clip_cursor = &old->result;
         seen++;
-        if (old->composite_id != img->composite_id || old->mask_id != img->mask_id ||
+        uint8_t *old_data = old->shared_buf ? old->shared_buf->data : old->buffer;
+        if (!old_data || old->result.bitmap != old_data ||
+            old->composite_id != img->composite_id || old->mask_id != img->mask_id ||
             old->source_pixels != img->source_pixels || old->mask_pixels != img->mask_pixels ||
-            old->result.w != w || old->result.h != h || old->result.bitmap != old->buffer)
+            old->clip_mode != clip_mode ||
+            old->clip_atop != clip_atop || old->clip_aleft != clip_aleft ||
+            old->clip_w != clip_w || old->clip_h != clip_h ||
+            old->result.w != res_w || old->result.h != res_h ||
+            old->result.stride != res_stride)
             continue;
 
-        uint8_t *buffer = old->buffer;
-        old->result.bitmap = old->buffer = NULL;
-        old->composite_id = 0;
-        batch->previous = cur;
-        return buffer;
+        SharedBitmapBuf *sb = shared_buf_adopt(old);
+        if (!sb)
+            return NULL;
+        render_priv->prev_clip_cursor = cur;
+        return sb;
     }
     if (!seen)
-        batch->previous = cur;
+        render_priv->prev_clip_cursor = cur;
     return NULL;
 }
 
 static void blend_vector_clip(ImageContext *state, ASS_Image *head)
 {
     ASS_Renderer *render_priv = state->renderer;
+    if (state->clip_mask_state == 1) {
+        // All-empty mask: regular \clip zeroes all images; \iclip is a complete no-op.
+        if (!state->clip_drawing_mode) {
+            for (ASS_Image *cur = head; cur; cur = cur->next)
+                cur->w = cur->h = cur->stride = 0;
+        }
+        return;
+    }
+    if (state->clip_mask_state == 2) {
+        // All-solid mask covering entire event: regular \clip is a no-op; \iclip zeroes all.
+        if (state->clip_drawing_mode) {
+            for (ASS_Image *cur = head; cur; cur = cur->next)
+                cur->w = cur->h = cur->stride = 0;
+        }
+        return;
+    }
     ASS_Vector pos = state->pos;
     const Bitmap *clip_bm = state->mask;
     if (!clip_bm)
         return;
+
+    bool queued_clip_job = false;
 
     // Iterate through bitmaps and blend/clip them
     for (ASS_Image *cur = head; cur; cur = cur->next) {
@@ -1114,6 +1253,7 @@ static void blend_vector_clip(ImageContext *state, ASS_Image *head)
         int bx, by, bw, bh, bs;
         int aleft, atop, bleft, btop;
         unsigned char *abuffer, *bbuffer, *nbuffer;
+        SharedBitmapBuf *reused = NULL;
 
         abuffer = cur->bitmap;
         bbuffer = clip_bm->buffer;
@@ -1148,37 +1288,46 @@ static void blend_vector_clip(ImageContext *state, ASS_Image *head)
                 continue;
             }
 
-            // Allocate new buffer and add to free list
-            nbuffer = ass_aligned_alloc(align, as * ah + align, false);
-            if (!nbuffer)
-                break;
-
-            // Blend together
-            size_t copy_bytes = (size_t) (ah - 1) * as + aw;
+            const uint8_t *mask = bbuffer + btop * bs + bleft;
             FrameBatch *batch = render_priv->batch;
-            if (batch) {
-                batch->clips[batch->n_clips++] = (ClipJob) {
-                    .dst = nbuffer,
-                    .src = abuffer,
-                    .mask = bbuffer + btop * bs + bleft,
-                    .dst_stride = as,
-                    .src_stride = as,
-                    .mask_stride = bs,
-                    .w = w,
-                    .h = h,
-                    .inverse = true,
-                    .copy_bytes = copy_bytes,
-                    .aleft = aleft,
-                    .atop = atop,
-                };
-                batch->clip_pixels += (size_t) w * h;
-                if (batch->n_clips == CLIP_BATCH_CAPACITY)
-                    flush_clips(batch);
-            } else {
-                memcpy(nbuffer, abuffer, copy_bytes);
-                ENGINE_CALL(&render_priv->engine, imul_bitmaps,
-                            nbuffer + atop * as + aleft, as,
-                            bbuffer + btop * bs + bleft, bs, w, h);
+            if (!state->owns_tight_mask) {
+                reused = reuse_clip(render_priv, (ASS_ImagePriv *) cur, state->mask, 1,
+                                    abuffer, mask, aw, ah, as, atop, aleft, w, h);
+            }
+            if (!reused) {
+                nbuffer = ass_aligned_alloc(align, as * ah + align, false);
+                if (!nbuffer) {
+                    ((ASS_ImagePriv *) cur)->composite_id = 0;
+                    break;
+                }
+                size_t copy_bytes = (size_t) (ah - 1) * as + aw;
+                if (batch) {
+                    batch->clips[batch->n_clips++] = (ClipJob) {
+                        .dst = nbuffer,
+                        .src = abuffer,
+                        .mask = mask,
+                        .dst_stride = as,
+                        .src_stride = as,
+                        .mask_stride = bs,
+                        .w = w,
+                        .h = h,
+                        .inverse = true,
+                        .copy_bytes = copy_bytes,
+                        .aleft = aleft,
+                        .atop = atop,
+                    };
+                    batch->clip_pixels += (size_t) w * h;
+                    queued_clip_job = true;
+                    if (batch->n_clips == CLIP_BATCH_CAPACITY) {
+                        flush_clips(batch);
+                        queued_clip_job = false;
+                    }
+                } else {
+                    memcpy(nbuffer, abuffer, copy_bytes);
+                    ENGINE_CALL(&render_priv->engine, imul_bitmaps,
+                                nbuffer + atop * as + aleft, as,
+                                mask, bs, w, h);
+                }
             }
         } else {
             // Regular clip
@@ -1192,9 +1341,11 @@ static void blend_vector_clip(ImageContext *state, ASS_Image *head)
             const uint8_t *src = abuffer + atop * as + aleft;
             const uint8_t *mask = bbuffer + btop * bs + bleft;
             FrameBatch *batch = render_priv->batch;
-            nbuffer = batch ? reuse_clip(batch, (ASS_ImagePriv *) cur, state->mask,
-                                         src, mask, w, h) : NULL;
-            if (!nbuffer) {
+            if (!state->owns_tight_mask) {
+                reused = reuse_clip(render_priv, (ASS_ImagePriv *) cur, state->mask, 0,
+                                    src, mask, w, h, (int) ns, 0, 0, w, h);
+            }
+            if (!reused) {
                 nbuffer = ass_aligned_alloc(align, ns * h + align, false);
                 if (!nbuffer) {
                     ((ASS_ImagePriv *) cur)->composite_id = 0;
@@ -1207,8 +1358,11 @@ static void blend_vector_clip(ImageContext *state, ASS_Image *head)
                         .w = w, .h = h, .inverse = false,
                     };
                     batch->clip_pixels += (size_t) w * h;
-                    if (batch->n_clips == CLIP_BATCH_CAPACITY)
+                    queued_clip_job = true;
+                    if (batch->n_clips == CLIP_BATCH_CAPACITY) {
                         flush_clips(batch);
+                        queued_clip_job = false;
+                    }
                 } else {
                     ENGINE_CALL(&render_priv->engine, mul_bitmaps, nbuffer, ns,
                                 src, as, mask, bs, w, h);
@@ -1222,9 +1376,33 @@ static void blend_vector_clip(ImageContext *state, ASS_Image *head)
         }
 
         ASS_ImagePriv *priv = (ASS_ImagePriv *) cur;
-        priv->buffer = cur->bitmap = nbuffer;
+        if (reused) {
+            priv->shared_buf = reused;
+            shared_buf_inc(reused);
+            priv->buffer = NULL;
+            cur->bitmap = reused->data;
+        } else {
+            priv->buffer = cur->bitmap = nbuffer;
+        }
         ass_cache_dec_ref(priv->source);
         priv->source = NULL;
+    }
+
+    if (state->owns_tight_mask) {
+        FrameBatch *batch = render_priv->batch;
+        if (queued_clip_job && batch) {
+            if (batch->n_deferred_masks == DEFERRED_MASK_CAPACITY)
+                flush_clips(batch);
+            if (batch->n_clips)
+                batch->deferred_masks[batch->n_deferred_masks++] = state->tight_mask.buffer;
+            else
+                ass_aligned_free(state->tight_mask.buffer);
+        } else {
+            ass_free_bitmap(&state->tight_mask);
+        }
+        state->tight_mask.buffer = NULL;
+        state->owns_tight_mask = false;
+        state->mask = NULL;
     }
 }
 
@@ -3518,11 +3696,25 @@ static void build_composite(const BitmapEngine *engine, BlurContext *blur,
         }
     }
 
+    int flags = k->filter.flags;
+    double r2x = restore_blur(k->filter.blur_x);
+    double r2y = restore_blur(k->filter.blur_y);
+    bool will_blur_bm = (!(flags & FILTER_NONZERO_BORDER) || (flags & FILTER_BORDER_STYLE_3)) &&
+                        (k->filter.be > 0 || r2x > 0.001 || r2y > 0.001);
+
     int bord = ass_be_padding(k->filter.be);
     if (!bord && n_bm == 1) {
-        ass_copy_bitmap(engine, &v->bm, last->bm);
-        v->bm.left += last->pos.x;
-        v->bm.top  += last->pos.y;
+        if (!will_blur_bm) {
+            // Zero-copy alias: k->bitmaps[i].bm is ref-counted for the lifetime of CompositeHashKey.
+            v->bm = *last->bm;
+            v->bm.left += last->pos.x;
+            v->bm.top  += last->pos.y;
+            v->shared_flags |= COMPOSITE_BM_SHARED;
+        } else {
+            ass_copy_bitmap(engine, &v->bm, last->bm);
+            v->bm.left += last->pos.x;
+            v->bm.top  += last->pos.y;
+        }
     } else if (n_bm && ass_alloc_bitmap(engine, &v->bm,
                                         rect.x_max - rect.x_min + 2 * bord,
                                         rect.y_max - rect.y_min + 2 * bord,
@@ -3570,9 +3762,6 @@ static void build_composite(const BitmapEngine *engine, BlurContext *blur,
         }
     }
 
-    int flags = k->filter.flags;
-    double r2x = restore_blur(k->filter.blur_x);
-    double r2y = restore_blur(k->filter.blur_y);
     if (!(flags & FILTER_NONZERO_BORDER) || (flags & FILTER_BORDER_STYLE_3))
         ass_synth_blur(engine, blur,
                        &v->bm, k->filter.be, r2x, r2y);
@@ -3583,24 +3772,39 @@ static void build_composite(const BitmapEngine *engine, BlurContext *blur,
         ass_fix_outline(engine, &v->bm, &v->bm_o);
 
     if (flags & FILTER_NONZERO_SHADOW) {
+        int sx = k->filter.shadow.x & SUBPIXEL_MASK;
+        int sy = k->filter.shadow.y & SUBPIXEL_MASK;
+        bool int_shift = (sx == 0 && sy == 0);
         if (flags & FILTER_NONZERO_BORDER) {
-            ass_copy_bitmap(engine, &v->bm_s, &v->bm_o);
-            if ((flags & FILTER_FILL_IN_BORDER) && !(flags & FILTER_FILL_IN_SHADOW))
-                ass_fix_outline(engine, &v->bm, &v->bm_s);
+            bool fix_s = (flags & FILTER_FILL_IN_BORDER) && !(flags & FILTER_FILL_IN_SHADOW);
+            bool fix_o_later = (flags & FILTER_FILL_IN_SHADOW) && !(flags & FILTER_FILL_IN_BORDER);
+            if (int_shift && !fix_s && !fix_o_later) {
+                // Zero-copy shadow alias: identical pixel buffer to bm_o.
+                v->bm_s = v->bm_o;
+                v->shared_flags |= COMPOSITE_BM_S_SHARED;
+            } else {
+                ass_copy_bitmap(engine, &v->bm_s, &v->bm_o);
+                if (fix_s)
+                    ass_fix_outline(engine, &v->bm, &v->bm_s);
+            }
         } else if (flags & FILTER_BORDER_STYLE_3) {
             v->bm_s = v->bm_o;
             memset(&v->bm_o, 0, sizeof(v->bm_o));
         } else {
-            ass_copy_bitmap(engine, &v->bm_s, &v->bm);
+            if (int_shift) {
+                v->bm_s = v->bm;
+                v->shared_flags |= COMPOSITE_BM_S_SHARED;
+            } else {
+                ass_copy_bitmap(engine, &v->bm_s, &v->bm);
+            }
         }
 
         // Works right even for negative offsets
         // '>>' rounds toward negative infinity, '&' returns correct remainder
         v->bm_s.left += k->filter.shadow.x >> 6;
         v->bm_s.top  += k->filter.shadow.y >> 6;
-        ass_shift_bitmap(engine, &v->bm_s,
-                         k->filter.shadow.x & SUBPIXEL_MASK,
-                         k->filter.shadow.y & SUBPIXEL_MASK);
+        if (!int_shift)
+            ass_shift_bitmap(engine, &v->bm_s, sx, sy);
     }
 
     if ((flags & FILTER_FILL_IN_SHADOW) && !(flags & FILTER_FILL_IN_BORDER))
@@ -3609,7 +3813,12 @@ static void build_composite(const BitmapEngine *engine, BlurContext *blur,
 
 static size_t composite_bytes(const CompositeHashValue *v)
 {
-    return bitmap_size(&v->bm) + bitmap_size(&v->bm_o) + bitmap_size(&v->bm_s);
+    size_t sz = bitmap_size(&v->bm_o);
+    if (!(v->shared_flags & COMPOSITE_BM_SHARED))
+        sz += bitmap_size(&v->bm);
+    if (!(v->shared_flags & COMPOSITE_BM_S_SHARED))
+        sz += bitmap_size(&v->bm_s);
+    return sz;
 }
 
 size_t ass_composite_construct(void *key, void *value, void *priv)
@@ -3661,6 +3870,13 @@ static void flush_events(ASS_Renderer *priv)
     }
     for (unsigned i = 0; i < batch->n_events; i++) {
         PendingEvent *event = &batch->events[i];
+        if (event->context.has_deferred_clip) {
+            event->context.has_deferred_clip = false;
+            resolve_vector_clip(&priv->state, &event->context,
+                                &event->context.clip_key, event->context.pos);
+            ass_cache_dec_ref(event->context.clip_key.outline);
+            event->context.clip_key.outline = NULL;
+        }
         priv->eimg[event->event_index].imgs = render_text(&event->context);
     }
     batch->n_composites = batch->n_composite_chunks = batch->n_events = batch->n_runs = 0;
@@ -3680,7 +3896,6 @@ static void render_event_bitmaps(RenderContext *state, EventImages *event)
         .clip_drawing_mode = state->clip_drawing_mode,
         .border_style = state->border_style,
     };
-    prepare_vector_clip(state, &context);
     bool event_has_pending_composite = false;
     if (batch && batch->n_composites) {
         for (unsigned i = 0; i < context.n_bitmaps; i++) {
@@ -3691,6 +3906,7 @@ static void render_event_bitmaps(RenderContext *state, EventImages *event)
             }
         }
     }
+    prepare_vector_clip(state, &context, event_has_pending_composite);
     if (!event_has_pending_composite) {
         event->imgs = render_text(&context);
         return;
@@ -3730,10 +3946,12 @@ static void add_background(RenderContext *state, EventImages *event_images)
         return;
     memset(nbuffer, 0xFF, w * h);
     uint32_t clr = state->c[3];
+    uint32_t base_clr = clr;
     ass_apply_fade(&clr, state->fade);
     ASS_Image *img = my_draw_bitmap(render_priv, nbuffer, w, h, w, left, top,
                                     clr, IMAGE_TYPE_SHADOW, NULL);
     if (img) {
+        ((ASS_ImagePriv *) img)->base_color = base_clr;
         img->next = event_images->imgs;
         event_images->imgs = img;
     }
@@ -3745,6 +3963,7 @@ static void add_background(RenderContext *state, EventImages *event_images)
 
 typedef struct {
     CompositeHashValue *source;
+    SharedBitmapBuf *shared_buf;
     unsigned char *bitmap;
     int w, h, stride, dst_x, dst_y;
     uint32_t color;
@@ -3811,6 +4030,7 @@ typedef struct event_render_cache_entry {
     uint64_t last_frame;
     size_t text_len;
     size_t effect_len;
+    size_t shared_bytes;
     long long start;
     long long duration;
     int margin_l, margin_r, margin_v;
@@ -3878,15 +4098,23 @@ static void translate_phase_release(TranslatePhase *ph)
     ph->n_runs = 0;
 }
 
-static void event_cache_entry_release(EventRenderCacheEntry *e)
+static void event_cache_entry_release(ASS_Renderer *priv,
+                                      EventRenderCacheEntry *e)
 {
     if (!e->kind)
         return;
-    for (int i = 0; i < e->n_imgs; i++)
+    for (int i = 0; i < e->n_imgs; i++) {
         ass_cache_dec_ref(e->imgs[i].source);
+        shared_buf_dec(e->imgs[i].shared_buf);
+    }
+    if (priv->event_cache_shared_bytes >= e->shared_bytes)
+        priv->event_cache_shared_bytes -= e->shared_bytes;
+    else
+        priv->event_cache_shared_bytes = 0;
     free(e->imgs);
     e->imgs = NULL;
     e->n_imgs = 0;
+    e->shared_bytes = 0;
     for (int i = 0; i < e->n_runs; i++)
         ass_cache_dec_ref(e->runs[i].image);
     free(e->runs);
@@ -3909,7 +4137,7 @@ void ass_event_cache_clear(ASS_Renderer *priv)
     if (!priv || !priv->event_cache)
         return;
     for (int i = 0; i < EVENT_RENDER_CACHE_SIZE; i++)
-        event_cache_entry_release(&priv->event_cache[i]);
+        event_cache_entry_release(priv, &priv->event_cache[i]);
 }
 
 static void ass_event_cache_prune_stale(ASS_Renderer *priv)
@@ -3924,7 +4152,7 @@ static void ass_event_cache_prune_stale(ASS_Renderer *priv)
         if (e->kind == EVENT_CACHE_NONE)
             continue;
         if (e->last_frame < stale_cutoff)
-            event_cache_entry_release(e);
+            event_cache_entry_release(priv, e);
         else if (e->kind == EVENT_CACHE_TRANSLATE && e->translate &&
                  e->translate->n_phases > 1)
             has_translate = true;
@@ -4528,9 +4756,11 @@ static bool event_cache_replay(ASS_Renderer *priv, ASS_Event *event,
             clr = ci->base_color;
             ass_apply_fade(&clr, fade);
         }
-        ASS_Image *img = my_draw_bitmap(priv, ci->bitmap, ci->w, ci->h,
-                                        ci->stride, ci->dst_x, ci->dst_y,
-                                        clr, ci->type, ci->source);
+        unsigned char *bm_ptr = (ci->source || ci->shared_buf) ? ci->bitmap : NULL;
+        ASS_Image *img = my_draw_bitmap_shared(priv, bm_ptr, ci->w, ci->h,
+                                               ci->stride, ci->dst_x, ci->dst_y,
+                                               clr, ci->type, ci->source,
+                                               ci->shared_buf);
         if (!img) {
             while (head)
                 head = ass_free_image(priv, head);
@@ -4613,7 +4843,7 @@ static void event_cache_store(ASS_Renderer *priv, const EventCacheKey *k,
     if (!run_mode) {
         for (ASS_Image *img = event_images->imgs; img; img = img->next) {
             ASS_ImagePriv *ip = (ASS_ImagePriv *) img;
-            if (!ip->source || ip->buffer)
+            if (!ip->source && !ip->buffer && !ip->shared_buf && img->w > 0 && img->h > 0)
                 return;
             if (++n_imgs > EVENT_CACHE_MAX_IMGS)
                 return;
@@ -4761,6 +4991,7 @@ static void event_cache_store(ASS_Renderer *priv, const EventCacheKey *k,
     }
 
     CachedEventImg *imgs = NULL;
+    size_t shared_bytes = 0;
     CachedEventRun *runs = NULL;
     ColorAnimOp *color_ops = NULL;
     TranslateCacheData *translate = NULL;
@@ -4840,10 +5071,25 @@ static void event_cache_store(ASS_Renderer *priv, const EventCacheKey *k,
         int idx = 0;
         for (ASS_Image *img = event_images->imgs; img; img = img->next) {
             ASS_ImagePriv *ip = (ASS_ImagePriv *) img;
+            SharedBitmapBuf *sb = NULL;
+            if (!ip->source && (ip->buffer || ip->shared_buf)) {
+                sb = shared_buf_adopt(ip);
+                if (!sb) {
+                    for (int j = 0; j < idx; j++) {
+                        ass_cache_dec_ref(imgs[j].source);
+                        shared_buf_dec(imgs[j].shared_buf);
+                    }
+                    free(imgs);
+                    return;
+                }
+                shared_buf_inc(sb);
+                shared_bytes += sb->bytes;
+            }
             ass_cache_inc_ref(ip->source);
             imgs[idx++] = (CachedEventImg) {
                 .source = ip->source,
-                .bitmap = img->bitmap,
+                .shared_buf = sb,
+                .bitmap = (ip->source || sb) ? img->bitmap : NULL,
                 .w = img->w,
                 .h = img->h,
                 .stride = img->stride,
@@ -4861,7 +5107,7 @@ static void event_cache_store(ASS_Renderer *priv, const EventCacheKey *k,
               stale ? stale :
               &priv->event_cache[base + (priv->event_cache_evict++ & 3u)];
 
-    event_cache_entry_release(dst);
+    event_cache_entry_release(priv, dst);
     dst->key_hash = k->key_hash;
     dst->style_fp = k->style_fp;
     dst->text_hash = k->text_hash;
@@ -4871,6 +5117,8 @@ static void event_cache_store(ASS_Renderer *priv, const EventCacheKey *k,
     dst->last_frame = priv->frame_seq;
     dst->text_len = k->text_len;
     dst->effect_len = k->effect_len;
+    dst->shared_bytes = shared_bytes;
+    priv->event_cache_shared_bytes += shared_bytes;
     dst->start = k->start;
     dst->duration = k->duration;
     dst->margin_l = k->margin_l;
@@ -5239,9 +5487,11 @@ ass_render_event(RenderContext *state, ASS_Event *event,
 static void check_cache_limits(ASS_Renderer *priv, CacheStore *cache)
 {
     ass_cache_cut(cache->composite_cache, cache->composite_max_size);
-    if (ass_cache_size(cache->composite_cache) > cache->composite_max_size)
+    if (ass_cache_size(cache->composite_cache) > cache->composite_max_size ||
+        priv->event_cache_shared_bytes > cache->composite_max_size / 2)
         ass_event_cache_prune_stale(priv);
-    if (ass_cache_size(cache->composite_cache) > cache->composite_max_size) {
+    if (ass_cache_size(cache->composite_cache) > cache->composite_max_size ||
+        priv->event_cache_shared_bytes > cache->composite_max_size) {
         ass_event_cache_clear(priv);
         ass_cache_cut(cache->composite_cache, cache->composite_max_size);
     }
@@ -5326,11 +5576,7 @@ ass_start_frame(ASS_Renderer *render_priv, ASS_Track *track,
 
     render_priv->prev_images_root = render_priv->images_root;
     render_priv->images_root = NULL;
-    if (render_priv->batch) {
-        ASS_ImagePriv *previous = (ASS_ImagePriv *) render_priv->prev_images_root;
-        render_priv->batch->previous = previous && previous->ref_count == 1 ?
-                                      &previous->result : NULL;
-    }
+    render_priv->prev_clip_cursor = render_priv->prev_images_root;
 
     check_cache_limits(render_priv, &render_priv->cache);
 
@@ -5758,6 +6004,8 @@ static ASS_Image *ass_free_image(ASS_Renderer *render_priv, ASS_Image *img) {
     ASS_ImagePriv *priv = (ASS_ImagePriv *) img;
     ass_cache_dec_ref(priv->source);
     ass_aligned_free(priv->buffer);
+    shared_buf_dec(priv->shared_buf);
+    priv->shared_buf = NULL;
     priv->result.next = (ASS_Image *) render_priv->image_pool;
     render_priv->image_pool = priv;
     ASAN_POISON_MEMORY_REGION(priv, sizeof(*priv));
@@ -6266,8 +6514,7 @@ static ASS_Image *finish_frame(ASS_Renderer *priv, int cnt,
     if (detect_change)
         *detect_change = ass_detect_change(priv);
 
-    if (priv->batch)
-        priv->batch->previous = NULL;
+    priv->prev_clip_cursor = NULL;
 
     // free the previous image list
     ass_frame_unref(priv, priv->prev_images_root);
