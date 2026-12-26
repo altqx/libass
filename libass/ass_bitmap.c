@@ -145,14 +145,12 @@ bool ass_copy_bitmap(const BitmapEngine *engine, Bitmap *dst, const Bitmap *src)
     return true;
 }
 
-bool ass_outline_to_bitmap_clipped(RenderContext *state, Bitmap *bm,
-                                   ASS_Outline *outline1, ASS_Outline *outline2,
-                                   int32_t cx0, int32_t cy0,
-                                   int32_t cx1, int32_t cy1)
+bool ass_outline_to_bitmap_clipped_ex(const BitmapEngine *engine,
+                                      RasterizerData *rst, Bitmap *bm,
+                                      ASS_Outline *outline1, ASS_Outline *outline2,
+                                      int32_t cx0, int32_t cy0,
+                                      int32_t cx1, int32_t cy1)
 {
-    ASS_Renderer *render_priv = state->renderer;
-    RasterizerData *rst = &state->rasterizer;
-
     int32_t orig_min_x = INT32_MAX, orig_min_y = INT32_MAX;
     if (outline1)
         ass_rasterizer_outline_min(rst, outline1, &orig_min_x, &orig_min_y);
@@ -164,7 +162,7 @@ bool ass_outline_to_bitmap_clipped(RenderContext *state, Bitmap *bm,
     int32_t orig_x_min = (orig_min_x - 1) >> 6;
     int32_t orig_y_min = (orig_min_y - 1) >> 6;
 
-    int32_t tile_size = 1 << render_priv->engine.tile_order;
+    int32_t tile_size = 1 << engine->tile_order;
     int32_t mask = tile_size - 1;
     const int32_t px_lim = (OUTLINE_MAX >> 6) - tile_size;
 
@@ -201,31 +199,37 @@ bool ass_outline_to_bitmap_clipped(RenderContext *state, Bitmap *bm,
     int32_t c_y1_d6 = int_to_d6(y_min + tile_h);
 
     if (outline1 && !ass_rasterizer_set_outline_clipped(rst, outline1, false,
-                                                        c_x0_d6, c_y0_d6, c_x1_d6, c_y1_d6)) {
-        ass_msg(render_priv->library, MSGL_WARN, "Failed to process glyph outline!\n");
+                                                        c_x0_d6, c_y0_d6, c_x1_d6, c_y1_d6))
         return false;
-    }
     if (outline2 && !ass_rasterizer_set_outline_clipped(rst, outline2, !!outline1,
-                                                        c_x0_d6, c_y0_d6, c_x1_d6, c_y1_d6)) {
-        ass_msg(render_priv->library, MSGL_WARN, "Failed to process glyph outline!\n");
+                                                        c_x0_d6, c_y0_d6, c_x1_d6, c_y1_d6))
         return false;
-    }
     if (rst->bbox.x_min > rst->bbox.x_max || rst->bbox.y_min > rst->bbox.y_max)
         return false;
 
-    if (!ass_alloc_bitmap(&render_priv->engine, bm, tile_w, tile_h, false))
+    if (!ass_alloc_bitmap(engine, bm, tile_w, tile_h, false))
         return false;
     bm->left = x_min;
     bm->top  = y_min;
 
-    if (!ass_rasterizer_fill(&render_priv->engine, rst, bm->buffer,
+    if (!ass_rasterizer_fill(engine, rst, bm->buffer,
                              x_min, y_min, bm->stride, tile_h, bm->stride)) {
-        ass_msg(render_priv->library, MSGL_WARN, "Failed to rasterize glyph!\n");
         ass_free_bitmap(bm);
         return false;
     }
 
     return true;
+}
+
+bool ass_outline_to_bitmap_clipped(RenderContext *state, Bitmap *bm,
+                                   ASS_Outline *outline1, ASS_Outline *outline2,
+                                   int32_t cx0, int32_t cy0,
+                                   int32_t cx1, int32_t cy1)
+{
+    return ass_outline_to_bitmap_clipped_ex(&state->renderer->engine,
+                                            &state->rasterizer, bm,
+                                            outline1, outline2,
+                                            cx0, cy0, cx1, cy1);
 }
 
 bool ass_outline_to_bitmap(RenderContext *state, Bitmap *bm,

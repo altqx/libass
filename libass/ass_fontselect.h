@@ -27,6 +27,7 @@
 typedef struct font_selector ASS_FontSelector;
 typedef struct font_info ASS_FontInfo;
 typedef struct ass_font_stream ASS_FontStream;
+struct hb_font_t;
 
 #include "ass_types.h"
 #include "ass.h"
@@ -294,11 +295,21 @@ ass_font_provider_add_font(ASS_FontProvider *provider,
  *
  */
 void ass_font_provider_free(ASS_FontProvider *provider);
+void *ass_font_provider_get_priv(ASS_FontProvider *provider);
 
 /**
  * \brief Update embedded and memory fonts
  */
 size_t ass_update_embedded_fonts(ASS_FontSelector *selector, size_t num_loaded);
 uint32_t ass_fontselect_epoch(const ASS_FontSelector *selector);
+bool ass_fontselect_try_update(ASS_FontSelector *selector, size_t *num_emfonts,
+                               const char *family, const char *path,
+                               const char *config, ASS_DefaultFontProvider dfp);
+bool ass_fontselect_get_shared_face(ASS_FontSelector *selector, int uid,
+                                    FT_Face *out_face, struct hb_font_t **out_hb,
+                                    uint8_t *out_arabic, bool *out_metrics_set);
+void ass_fontselect_set_shared_face(ASS_FontSelector *selector, int uid,
+                                    FT_Face face, struct hb_font_t *hb_font,
+                                    uint8_t arabic);
 
 #endif                          /* LIBASS_FONTSELECT_H */
