@@ -30,6 +30,7 @@
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_TRUETYPE_TABLES_H
+#include <hb-ot.h>
 enum {
     VERT = 0,
     VKNA,
@@ -60,6 +61,7 @@ struct ass_shaper {
 
     // OpenType features
     int n_features;
+    bool kern;
     hb_feature_t features[NUM_FEATURES];
     hb_language_t language;
 
@@ -205,10 +207,54 @@ static void init_features(ASS_Shaper *shaper)
     shaper->features[CLIG].end = UINT_MAX;
 }
 
+#if HB_VERSION_ATLEAST(2, 0, 0)
+static bool script_needs_gpos_kern(hb_script_t script)
+{
+    switch (script) {
+        case HB_SCRIPT_ARABIC:
+        case HB_SCRIPT_BENGALI:
+        case HB_SCRIPT_DEVANAGARI:
+        case HB_SCRIPT_GUJARATI:
+        case HB_SCRIPT_GURMUKHI:
+        case HB_SCRIPT_HEBREW:
+        case HB_SCRIPT_KANNADA:
+        case HB_SCRIPT_KHMER:
+        case HB_SCRIPT_LAO:
+        case HB_SCRIPT_MALAYALAM:
+        case HB_SCRIPT_MONGOLIAN:
+        case HB_SCRIPT_MYANMAR:
+        case HB_SCRIPT_ORIYA:
+        case HB_SCRIPT_SINHALA:
+        case HB_SCRIPT_SYRIAC:
+        case HB_SCRIPT_TAMIL:
+        case HB_SCRIPT_TELUGU:
+        case HB_SCRIPT_THAANA:
+        case HB_SCRIPT_THAI:
+        case HB_SCRIPT_TIBETAN:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool face_kerns_script(hb_face_t *face, hb_script_t script)
+{
+    hb_tag_t tags[HB_OT_MAX_TAGS_PER_SCRIPT];
+    unsigned count = HB_OT_MAX_TAGS_PER_SCRIPT;
+    unsigned languages = 0;
+    unsigned index = 0;
+    hb_ot_tags_from_script_and_language(script, HB_LANGUAGE_INVALID,
+                                        &count, tags, &languages, NULL);
+    return hb_ot_layout_table_select_script(face, HB_OT_TAG_GPOS,
+                                            count, tags, &index, NULL);
+}
+#endif
+
 /**
  * \brief Set features depending on properties of the run
  */
-static void set_run_features(ASS_Shaper *shaper, GlyphInfo *info)
+static void set_run_features(ASS_Shaper *shaper, GlyphInfo *info,
+                             hb_face_t *hb_face, hb_script_t script)
 {
     // enable vertical substitutions for @font runs
     if (info->font->desc.vertical)
@@ -221,6 +267,18 @@ static void set_run_features(ASS_Shaper *shaper, GlyphInfo *info)
         shaper->features[LIGA].value = shaper->features[CLIG].value = 0;
     else
         shaper->features[LIGA].value = shaper->features[CLIG].value = 1;
+
+    bool kern = shaper->kern;
+#if HB_VERSION_ATLEAST(2, 0, 0)
+    // Uniscribe does not fall back to "latn" GPOS or the legacy "kern" table
+    // for complex scripts like Thai whose own GPOS script entry is absent.
+    if (kern && script_needs_gpos_kern(script) && !face_kerns_script(hb_face, script))
+        kern = false;
+#else
+    (void) hb_face;
+    (void) script;
+#endif
+    shaper->features[KERN].value = kern;
 }
 
 /**
@@ -791,9 +849,12 @@ static bool shape_harfbuzz(ASS_Shaper *shaper, GlyphInfo *glyphs, size_t len)
         props.script = glyphs[offset].script;
         props.language  = hb_shaper_get_run_language(shaper, props.script);
         hb_buffer_set_segment_properties(buf, &props);
+#if HB_VERSION_ATLEAST(2, 4, 0)
+        hb_buffer_set_flags(buf, HB_BUFFER_FLAG_DO_NOT_INSERT_DOTTED_CIRCLE);
+#endif
 
-        set_run_features(shaper, glyphs + offset);
         hb_face_t *hb_face = hb_font_get_face(font);
+        set_run_features(shaper, glyphs + offset, hb_face, props.script);
         hb_shape_plan_t *plan = NULL;
         for (int p_i = 0; p_i < SHAPER_PLAN_CACHE_SIZE; p_i++) {
             if (shaper->plan_cache[p_i].plan &&
@@ -919,6 +980,7 @@ static void shape_fribidi(ASS_Shaper *shaper, GlyphInfo *glyphs, size_t len)
  */
 void ass_shaper_set_kerning(ASS_Shaper *shaper, bool kern)
 {
+    shaper->kern = kern;
     shaper->features[KERN].value = kern;
 }
 
