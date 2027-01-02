@@ -6610,7 +6610,9 @@ static inline bool push_active_eid(ASS_Renderer *priv, int *n_active, int eid)
  * over "shards". A shard is a renderer of its own: it has its own caches,
  * shaper, rasterizer, event cache and FT_Library/FT_Faces, and renders events
  * from start to finish without any locking. Only the main renderer, which is
- * shard 0, opens fonts. The others are created when they are first needed.
+ * shard 0, opens fonts, and only the thread calling ass_render_frame() uses it,
+ * as its fonts read from files and font providers. The others have their fonts in
+ * memory. They are created when they are first needed.
  *
  * An event stays with the shard that rendered it last, so caches remain as
  * effective as with one renderer. A shard without work left takes events from
@@ -6677,8 +6679,24 @@ typedef enum {
     EVENT_DEFERRED,     // needs a font that only the main renderer can open
 } EventResult;
 
+#ifdef _WIN32
+typedef DWORD ThreadId;
+static ThreadId current_thread(void)
+{
+    return GetCurrentThreadId();
+}
+#else
+typedef const void *ThreadId;
+static ThreadId current_thread(void)
+{
+    static __thread char id;
+    return &id;
+}
+#endif
+
 typedef struct event_shards {
     int n_threads;
+    ThreadId main_thread;
     ASS_Renderer *shard[MAX_SHARDS];    // [0] is the main renderer
     AtomicUint in_use[MAX_SHARDS];     // a thread renders with the shard
     AtomicUint next[MAX_SHARDS];       // next entry of each queue
@@ -6837,6 +6855,8 @@ static void render_queue(ASS_Renderer *priv, ASS_Renderer *shard, unsigned index
 
 static bool take_shard(EventShards *shards, unsigned i)
 {
+    if (!i && shards->main_thread != current_thread())
+        return false;
     return atomic_try_lock(&shards->in_use[i]);
 }
 
@@ -6999,6 +7019,7 @@ static int render_sharded(ASS_Renderer *priv, const int *eids, int n, bool paral
 
     long long start = time_us();
     shards->eids = eids;
+    shards->main_thread = current_thread();
     for (int i = 0; i < n; i++)
         shards->todo[i] = i;
     FrameBatch *batch = priv->batch;
