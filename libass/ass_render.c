@@ -6609,20 +6609,23 @@ static inline bool push_active_eid(ASS_Renderer *priv, int *n_active, int eid)
  * With a frame dispatcher set, the events of an expensive frame are spread
  * over "shards". A shard is a renderer of its own: it has its own caches,
  * shaper, rasterizer, event cache and FT_Library/FT_Faces, and renders events
- * from start to finish without any locking. Only the font selector, which is
- * needed when a face is opened, is shared and protected by a lock. The main
- * renderer is shard 0, the others are created when they are first needed.
+ * from start to finish without any locking. Only the main renderer, which is
+ * shard 0, opens fonts. The others are created when they are first needed.
  *
  * An event stays with the shard that rendered it last, so caches remain as
  * effective as with one renderer. A shard without work left takes events from
  * the others. Sorting, collision handling and change detection work on all
  * events together afterwards, in the same order as without shards.
  */
-#if defined(HAVE_C11_ATOMICS) && !defined(_WIN32) && \
-    (!defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__))
+#include "ass_atomic.h"
+#if HAVE_ATOMICS && (!defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__))
 #define ENABLE_SHARDS 1
-#include <stdatomic.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
 #include <time.h>
+#endif
 #else
 #define ENABLE_SHARDS 0
 #endif
@@ -6677,8 +6680,8 @@ typedef enum {
 typedef struct event_shards {
     int n_threads;
     ASS_Renderer *shard[MAX_SHARDS];    // [0] is the main renderer
-    atomic_bool in_use[MAX_SHARDS];     // a thread renders with the shard
-    atomic_uint next[MAX_SHARDS];       // next entry of each queue
+    AtomicUint in_use[MAX_SHARDS];     // a thread renders with the shard
+    AtomicUint next[MAX_SHARDS];       // next entry of each queue
     unsigned end[MAX_SHARDS];
     unsigned queued;                    // shards taking part in this frame
     const int *eids;
@@ -6696,9 +6699,17 @@ typedef struct event_shards {
 
 static long long time_us(void)
 {
+#ifdef _WIN32
+    LARGE_INTEGER freq, now;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&now);
+    return now.QuadPart / freq.QuadPart * 1000000 +
+           now.QuadPart % freq.QuadPart * 1000000 / freq.QuadPart;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec * 1000000LL + ts.tv_nsec / 1000;
+#endif
 }
 
 static void shard_empty_caches(ASS_Renderer *shard, bool fonts)
@@ -6819,20 +6830,19 @@ static void render_queue(ASS_Renderer *priv, ASS_Renderer *shard, unsigned index
 {
     EventShards *shards = priv->shards;
     unsigned i;
-    while (atomic_load_explicit(&shards->next[q], memory_order_relaxed) < shards->end[q] &&
-           (i = atomic_fetch_add_explicit(&shards->next[q], 1,
-                                          memory_order_relaxed)) < shards->end[q])
+    while (atomic_get(&shards->next[q]) < shards->end[q] &&
+           (i = atomic_next(&shards->next[q])) < shards->end[q])
         render_position(priv, shard, index, shards->order[i]);
 }
 
 static bool take_shard(EventShards *shards, unsigned i)
 {
-    return !atomic_exchange_explicit(&shards->in_use[i], true, memory_order_acquire);
+    return atomic_try_lock(&shards->in_use[i]);
 }
 
 static void leave_shard(EventShards *shards, unsigned i)
 {
-    atomic_store_explicit(&shards->in_use[i], false, memory_order_release);
+    atomic_unlock(&shards->in_use[i]);
 }
 
 static void run_shards(void *data, unsigned index)
@@ -6933,7 +6943,7 @@ static void render_todo(ASS_Renderer *priv, const FrameBatch *batch,
     }
     for (int i = 0; i < n_shards; i++) {
         count[i + 1] += count[i];
-        atomic_store_explicit(&shards->next[i], count[i], memory_order_relaxed);
+        atomic_set(&shards->next[i], count[i]);
         shards->end[i] = count[i + 1];
     }
     for (int i = 0; i < n_large; i++)

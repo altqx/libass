@@ -43,6 +43,9 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
+#else
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #endif
 
 #include "ass.h"
@@ -1398,6 +1401,103 @@ static void test_frame_threads(void)
         }
     free(script);
 }
+
+#ifdef _WIN32
+
+typedef struct {
+    ASS_FrameJob job;
+    void *jobs;
+    unsigned index;
+} ThreadJob;
+
+static DWORD WINAPI run_thread_job(void *opaque)
+{
+    ThreadJob *t = opaque;
+    t->job(t->jobs, t->index);
+    return 0;
+}
+
+static int thread_dispatch(void *opaque, ASS_FrameJob job, void *jobs, unsigned count)
+{
+    DispatchProbe *probe = opaque;
+    HANDLE threads[8] = {0};
+    ThreadJob args[8];
+    if (count > 8) {
+        for (unsigned i = 0; i < count; i++)
+            job(jobs, i);
+        return 0;
+    }
+    probe->calls++;
+    for (unsigned i = 1; i < count; i++) {
+        args[i] = (ThreadJob) { job, jobs, i };
+        threads[i] = CreateThread(NULL, 0, run_thread_job, &args[i], 0, NULL);
+    }
+    job(jobs, 0);
+    for (unsigned i = 1; i < count; i++) {
+        if (threads[i]) {
+            WaitForSingleObject(threads[i], INFINITE);
+            CloseHandle(threads[i]);
+        } else {
+            job(jobs, i);
+        }
+    }
+    return 0;
+}
+
+// Fonts of the system, which DirectWrite reads, on threads that run at the same time
+static void test_system_fonts_on_threads(void)
+{
+    static const char *const fonts[] = {
+        "Arial", "Times New Roman", "Courier New", "Segoe UI", "Consolas", "Yu Gothic",
+    };
+    size_t cap = 65536, len;
+    char *script = xmalloc(cap);
+    len = snprintf(script, cap,
+        "[Script Info]\nPlayResX: 640\nPlayResY: 360\n[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, BackColour, "
+        "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Arial,24,&H00FFFFFF,&H00000000,&H80000000,1,2,1,7,0,0,0,1\n"
+        "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n");
+    for (int i = 0; i < 120; i++)
+        len += snprintf(script + len, cap - len,
+            "Dialogue: %d,0:00:0%d.00,0:00:0%d.50,Default,,0,0,0,,"
+            "{\\pos(%d,%d)\\fn%s\\b%d\\t(\\fs%d\\frz%d)}Glyphs \xD0\x96 \xE4\xB8\x80 %d\n",
+            i % 3, i / 60, i / 60 + 1, i * 37 % 560, i * 53 % 330,
+            fonts[i % (sizeof(fonts) / sizeof(fonts[0]))], i / 6 % 2, 20 + i % 30, i * 7, i);
+
+    ASS_Renderer *r[2];
+    ASS_Track *t[2];
+    DispatchProbe probe = {0};
+    ASS_Library *system = ass_library_init();
+    ass_set_message_cb(system, msg_callback, NULL);
+    for (int i = 0; i < 2; i++) {
+        r[i] = ass_renderer_init(system);
+        ass_set_frame_size(r[i], FRAME_W, FRAME_H);
+        ass_set_fonts(r[i], NULL, "Arial", ASS_FONTPROVIDER_AUTODETECT, NULL, 1);
+        char *copy = xstrdup(script);
+        t[i] = ass_read_memory(system, copy, len, NULL);
+        free(copy);
+    }
+    ass_set_frame_dispatch(r[1], thread_dispatch, &probe);
+    ass_set_frame_threads(r[1], 8);
+    int drawn = 0;
+    for (int ms = 0; ms < 2500; ms += 50) {
+        ASS_Image *serial = ass_render_frame(r[0], t[0], ms, NULL);
+        ASS_Image *threaded = ass_render_frame(r[1], t[1], ms, NULL);
+        drawn += !!serial;
+        CHECK(same_images(serial, threaded), "system fonts on threads at %d", ms);
+    }
+    CHECK(probe.calls > 0, "no events were rendered on threads");
+    printf("system fonts on threads: %d frames with images, %u dispatches\n", drawn, probe.calls);
+    for (int i = 0; i < 2; i++) {
+        ass_renderer_done(r[i]);
+        ass_free_track(t[i]);
+    }
+    ass_library_done(system);
+    free(script);
+}
+
+#endif
 
 static void test_core_perf_invariants(void)
 {
@@ -3702,6 +3802,9 @@ int main(int argc, char *argv[])
     test_render_events();
     test_frame_dispatch();
     test_frame_threads();
+#ifdef _WIN32
+    test_system_fonts_on_threads();
+#endif
     test_add_font_ref();
     test_core_perf_invariants();
     test_fontselect_and_faces();

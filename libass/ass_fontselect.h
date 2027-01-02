@@ -252,6 +252,7 @@ ass_fontselect_init(ASS_Library *library, FT_Library ftlibrary, size_t *num_emfo
 char *ass_font_select(ASS_FontSelector *priv,
                       const ASS_Font *font, int *index, char **postscript_name,
                       int *uid, ASS_FontStream *data, uint32_t code);
+bool ass_font_stream_is_memory(const ASS_FontStream *stream);
 void ass_fontselect_free(ASS_FontSelector *priv);
 
 // Font provider functions

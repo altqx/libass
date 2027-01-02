@@ -199,6 +199,14 @@ static ASS_FontProviderFuncs ft_funcs = {
     .destroy_font      = destroy_font_ft,
 };
 
+/**
+ * \brief Check if a stream only copies from a font in memory, which any thread can do
+ */
+bool ass_font_stream_is_memory(const ASS_FontStream *stream)
+{
+    return stream->func == get_data_embedded;
+}
+
 static void load_fonts_from_dir(ASS_Library *library, const char *dir)
 {
     ASS_Dir d;

@@ -714,8 +714,8 @@ void ass_set_frame_dispatch(ASS_Renderer *priv, ASS_FrameDispatch dispatch,
  * thread has its own caches; the limits of ass_set_cache_limits() are divided
  * between them. The message callback of the library may be called from any of
  * the threads. Font providers, font files and the font diagnostics callbacks
- * are only used on the calling thread. Does nothing on Windows and where the
- * compiler has no C11 atomics.
+ * are only used on the calling thread. Does nothing where the compiler has
+ * neither C11 atomics nor the intrinsics of MSVC.
  */
 #define LIBASS_HAS_FRAME_THREADS 1
 void ass_set_frame_threads(ASS_Renderer *priv, int threads);

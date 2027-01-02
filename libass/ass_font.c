@@ -672,6 +672,7 @@ static void report_face_opened(ASS_Font *font, int uid, FT_Face face)
 typedef struct font_file {
     struct font_file *next;
     char *path;
+    void *stream_priv;  // of the font provider, if it was read from a stream
     unsigned char *data;
     size_t size;
 } FontFile;
@@ -698,30 +699,49 @@ static void font_files_free(ASS_Renderer *priv)
     }
 }
 
-static FontFile *load_font_file(ASS_Renderer *priv, const char *path)
+static bool read_font_file(FontFile *file, const char *path)
 {
-    for (FontFile *file = priv->font_files; file; file = file->next)
-        if (!strcmp(file->path, path))
-            return file;
-
-    FontFile *file = calloc(1, sizeof(*file));
-    FILE *fp = file ? ass_open_file(path, FN_EXTERNAL) : NULL;
-    if (!fp) {
-        free(file);
-        return NULL;
-    }
+    FILE *fp = ass_open_file(path, FN_EXTERNAL);
+    if (!fp)
+        return false;
     long size = fseek(fp, 0, SEEK_END) ? -1 : ftell(fp);
     bool ok = size > 0 && !fseek(fp, 0, SEEK_SET) &&
         (file->data = malloc(size)) &&
-        fread(file->data, 1, size, fp) == (size_t) size &&
-        (file->path = strdup(path));
+        fread(file->data, 1, size, fp) == (size_t) size;
     fclose(fp);
-    if (!ok) {
+    file->size = size;
+    return ok;
+}
+
+static bool read_font_stream(FontFile *file, const ASS_FontStream *stream)
+{
+    file->size = stream->func(stream->priv, NULL, 0, 0);
+    return file->size && (file->data = malloc(file->size)) &&
+        stream->func(stream->priv, file->data, 0, file->size) == file->size;
+}
+
+/**
+ * \brief Read a font into memory once
+ * \param stream read from this if it has a function, and from path otherwise
+ */
+static FontFile *load_font_file(ASS_Renderer *priv, const char *path,
+                                const ASS_FontStream *stream)
+{
+    void *stream_priv = stream->func ? stream->priv : NULL;
+    for (FontFile *file = priv->font_files; file; file = file->next)
+        if (file->stream_priv == stream_priv && (stream_priv || !strcmp(file->path, path)))
+            return file;
+
+    FontFile *file = calloc(1, sizeof(*file));
+    if (!file)
+        return NULL;
+    file->stream_priv = stream_priv;
+    if (!(stream->func ? read_font_stream(file, stream) : read_font_file(file, path)) ||
+            !(file->path = strdup(path))) {
         free(file->data);
         free(file);
         return NULL;
     }
-    file->size = size;
     file->next = priv->font_files;
     priv->font_files = file;
     return file;
@@ -731,7 +751,7 @@ static FontFile *load_font_file(ASS_Renderer *priv, const char *path)
  * \brief Let event shards copy the faces opened so far
  * Called on the thread of the main renderer while no shard renders. Reads the
  * files here, so that the other threads do no file access, which Emscripten
- * would proxy to the thread waiting for them.
+ * would proxy to the thread waiting for them, and do not call font providers.
  */
 void ass_fonts_share(ASS_Renderer *priv)
 {
@@ -740,8 +760,8 @@ void ass_fonts_share(ASS_Renderer *priv)
             continue;
         for (int i = font->n_shared; i < font->n_faces; i++) {
             ASS_FaceSource *source = &font->sources[i];
-            if (source->path && !source->stream.func)
-                source->file = load_font_file(priv, source->path);
+            if (source->path && !ass_font_stream_is_memory(&source->stream))
+                source->file = load_font_file(priv, source->path, &source->stream);
         }
         font->n_shared = font->n_faces;
         for (int i = 0; i < font->n_faces; i++) {
@@ -763,7 +783,7 @@ void ass_fonts_unshare(ASS_Renderer *priv)
 
 static FT_Face open_shared_face(ASS_Font *font, const ASS_FaceSource *source)
 {
-    if (source->stream.func) {
+    if (ass_font_stream_is_memory(&source->stream)) {
         ASS_FontStream stream = source->stream;
         return ass_face_stream(font->library, font->ftlibrary, source->path,
                                &stream, source->index);
