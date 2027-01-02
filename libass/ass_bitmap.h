@@ -83,6 +83,8 @@ void ass_synth_blur(const BitmapEngine *engine, BlurContext *ctx, Bitmap *bm,
 
 bool ass_gaussian_blur(const BitmapEngine *engine, BlurContext *ctx, Bitmap *bm,
                        double r2x, double r2y);
+bool ass_gaussian_blur_to(const BitmapEngine *engine, BlurContext *ctx,
+                          Bitmap *dst, const Bitmap *src, double r2x, double r2y);
 void ass_shift_bitmap(const BitmapEngine *engine, Bitmap *bm,
                       int shift_x, int shift_y);
 void ass_fix_outline(const BitmapEngine *engine, Bitmap *bm_g, Bitmap *bm_o);

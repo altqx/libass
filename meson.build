@@ -83,6 +83,22 @@ if (
     conf.set('HAVE_FSTAT', 1)
 endif
 
+# Needed to render events on several threads
+if cc.links(
+    '''
+    #include <stdatomic.h>
+    int main(void) {
+        atomic_uint i; atomic_bool b;
+        atomic_init(&i, 0); atomic_init(&b, 0);
+        return atomic_fetch_add_explicit(&i, 1, memory_order_relaxed) +
+               atomic_exchange_explicit(&b, 1, memory_order_acquire);
+    }
+    ''',
+    name: 'C11 atomics',
+)
+    conf.set('HAVE_C11_ATOMICS', 1)
+endif
+
 # Dependencies
 
 deps += cc.find_library('m', required: false)

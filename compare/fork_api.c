@@ -1349,6 +1349,56 @@ static void test_frame_dispatch(void)
     ass_free_track(b);
 }
 
+// Whole events on several threads, with fonts that are first needed in the middle
+// of a frame. The dispatcher runs the jobs in reverse, so an event that depends on
+// the ones rendered before it would look different.
+static void test_frame_threads(void)
+{
+    static const char *const texts[] = {
+        "Plain", "\xCE\xB1\xCE\xB2\xCE\xB3", "\xD0\x96\xD1\x8F", "\xE0\xB8\x81\xE0\xB8\xB2",
+        "\xE2\x86\x92\xE2\x88\x91", "\xE4\xB8\x80\xE4\xBA\x8C", "{\\fnNo Such Font}Other",
+        "{\\blur2\\clip(0,0,320,180)}Clip", "{\\b1\\fnLiberation Sans}Bold \xD7\x90",
+    };
+    size_t cap = 32768, len;
+    char *script = xmalloc(cap);
+    len = snprintf(script, cap,
+        "[Script Info]\nPlayResX: 640\nPlayResY: 360\n[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, BackColour, "
+        "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Noto Sans,24,&H00FFFFFF,&H00000000,&H80000000,1,2,1,7,0,0,0,1\n"
+        "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n");
+    for (int i = 0; i < 90; i++)
+        len += snprintf(script + len, cap - len,
+            "Dialogue: %d,0:00:0%d.00,0:00:0%d.%s,Default,,0,0,0,,{\\pos(%d,%d)}%s %d\n",
+            i % 3, i / 30, i / 30 + 1, i % 2 ? "50" : "00", i * 37 % 560, i * 53 % 330,
+            texts[i * 5 % (sizeof(texts) / sizeof(texts[0]))], i);
+
+    const int threads[] = {1, 2, 8};
+    for (size_t k = 0; k < sizeof(threads) / sizeof(threads[0]); k++)
+        for (int fail = 0; fail < 2; fail++) {
+            ASS_Track *a = parse(script, len), *b = parse(script, len);
+            ASS_Renderer *serial = new_renderer(library), *parallel = new_renderer(library);
+            DispatchProbe probe = { .fail = fail };
+            ass_set_frame_dispatch(parallel, reverse_dispatch, &probe);
+            ass_set_frame_threads(parallel, threads[k]);
+            for (int t = 0; t < 3500; t += 125) {
+                int ca, cb;
+                ASS_Image *ia = ass_render_frame(serial, a, t, &ca);
+                ASS_Image *ib = ass_render_frame(parallel, b, t, &cb);
+                CHECK(same_images(ia, ib), "%d frame threads at %d", threads[k], t);
+                if (t == 1500) {    // drops all opened fonts
+                    ass_set_fonts(parallel, NULL, "sans-serif", ASS_FONTPROVIDER_NONE, NULL, 1);
+                    ass_set_fonts(serial, NULL, "sans-serif", ASS_FONTPROVIDER_NONE, NULL, 1);
+                }
+            }
+            ass_renderer_done(serial);
+            ass_renderer_done(parallel);
+            ass_free_track(a);
+            ass_free_track(b);
+        }
+    free(script);
+}
+
 static void test_core_perf_invariants(void)
 {
     // 1. Event render cache: STATIC, FAD_ONLY (including fade==0 crossing),
@@ -3581,7 +3631,7 @@ static void test_blur_clip_and_shadow_invariants(void)
         "{\\an7\\pos(300,20)\\bord0\\shad0\\blur12\\p1}m 0 0 l 120 0 120 80 0 80{\\p0}\n"
         "Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,"
         "{\\an7\\pos(460,20)\\bord0\\shad0\\blur8\\p1}m 0 0 l 100 0 100 60 60 60 60 90 0 90{\\p0}\n"
-        // Tiny \blur0.5 on both normal text and 1px-wide glyph (exercises small_blur2_direct_wasm w<=4!)
+        // Tiny \blur0.5 on both normal text and 1px-wide glyph
         "Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\an7\\pos(20,120)\\blur0.5}Tiny blur i . |\n"
         "Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\an7\\pos(220,120)\\bord0\\shad0\\blur0.5\\p1}m 0 0 l 1 0 1 10 0 10{\\p0}\n"
         // Large \blur30 and \blur80
@@ -3651,6 +3701,7 @@ int main(int argc, char *argv[])
     test_set_style();
     test_render_events();
     test_frame_dispatch();
+    test_frame_threads();
     test_add_font_ref();
     test_core_perf_invariants();
     test_fontselect_and_faces();

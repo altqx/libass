@@ -165,6 +165,7 @@ void ass_set_fonts(ASS_Renderer *priv, const char *default_font,
 
     ass_cache_empty(priv->cache.font_cache);
     ass_cache_empty(priv->cache.metrics_cache);
+    ass_shards_drop_fonts(priv);
 
     if (priv->fontselect &&
         ass_fontselect_try_update(priv->fontselect, &priv->num_emfonts,

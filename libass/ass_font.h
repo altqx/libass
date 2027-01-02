@@ -56,6 +56,11 @@ struct ass_iconv_cache;
 
 struct ass_font {
     ASS_FontDesc desc;
+    ASS_Renderer *renderer;
+    ASS_Font *main;     // the font of the main renderer that an event shard copies
+    ASS_Font *next;     // in the list of the main renderer
+    struct face_source *sources;    // only in the main renderer
+    int n_shared;       // faces that event shards can copy
     ASS_Library *library;
     FT_Library ftlibrary;
     int faces_uid[ASS_FONT_MAX_FACES];
@@ -97,5 +102,8 @@ FT_Face ass_face_open(ASS_Library *lib, FT_Library ftlib, const char *path,
                       const char *postscript_name, int index);
 FT_Face ass_face_stream(ASS_Library *lib, FT_Library ftlib, const char *name,
                         const ASS_FontStream *stream, int index);
+
+void ass_fonts_share(ASS_Renderer *priv);
+void ass_fonts_unshare(ASS_Renderer *priv);
 
 #endif                          /* LIBASS_FONT_H */

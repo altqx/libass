@@ -950,8 +950,8 @@ static size_t build_tags(TagToken *tokens, size_t capacity,
 // Blocks whose text or tokens are larger than this are not cached, so that
 // a single block cannot take up a large part of the cache. They are compiled
 // and applied in pieces every time instead, as when caching fails.
-#define MAX_CACHED_TAGS_SIZE (TAGS_CACHE_MAX_SIZE / 4)
-#define MAX_CACHED_TAGS_COUNT (TAGS_CACHE_MAX_SIZE / 64 / sizeof(TagToken))
+#define MAX_CACHED_TAGS_SIZE TAGS_CACHE_MAX_BLOCK
+#define MAX_CACHED_TAGS_COUNT (TAGS_CACHE_MAX_BLOCK / 16 / sizeof(TagToken))
 
 static bool is_cacheable(char *start, char *end)
 {
@@ -1679,7 +1679,7 @@ char *ass_parse_tags(RenderContext *state, char *p, char *end)
         }
         // Unlike the other caches, this is limited after every block,
         // so that a frame with many different blocks cannot exceed it.
-        ass_cache_cut(cache, TAGS_CACHE_MAX_SIZE);
+        ass_cache_cut(cache, render_priv->cache.tags_max_size);
         if (hit)
             return end;
     }

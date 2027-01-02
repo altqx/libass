@@ -82,6 +82,19 @@ AS_IF([test "x$ac_cv_header_iconv_h" = xyes], [
         AC_DEFINE(CONFIG_ICONV, 1, [use iconv])
     ])
 ])
+# Needed to render events on several threads
+AC_MSG_CHECKING([for C11 atomics])
+AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include <stdatomic.h>]], [[
+    atomic_uint i; atomic_bool b;
+    atomic_init(&i, 0); atomic_init(&b, 0);
+    return atomic_fetch_add_explicit(&i, 1, memory_order_relaxed) +
+           atomic_exchange_explicit(&b, 1, memory_order_acquire);
+]])], [
+    AC_MSG_RESULT([yes])
+    AC_DEFINE(HAVE_C11_ATOMICS, 1, [compiler has C11 atomics])
+], [
+    AC_MSG_RESULT([no])
+])
 # Locate math functions. Most systems have it either in libc or libm, but a few
 # have some, eg C89, functions in libc and others in libm. Use C99 lrint to probe.
 AC_SEARCH_LIBS([lrint], [m], [
