@@ -676,7 +676,16 @@ typedef struct font_file {
     size_t size;
 } FontFile;
 
-void ass_font_files_free(ASS_Renderer *priv)
+// Where a face was opened from, for the copies of event shards
+typedef struct face_source {
+    char *path, *postscript_name;
+    int index;
+    ASS_FontStream stream;
+    FontFile *file;
+    int charmap;
+} ASS_FaceSource;
+
+static void font_files_free(ASS_Renderer *priv)
 {
     FontFile *file = priv->font_files;
     priv->font_files = NULL;
@@ -719,43 +728,139 @@ static FontFile *load_font_file(ASS_Renderer *priv, const char *path)
 }
 
 /**
- * \brief Open a font file for an event shard.
- * All shards read the same copy of the file, so that glyph loading does no
- * file access, which Emscripten would proxy to the thread waiting for them.
+ * \brief Let event shards copy the faces opened so far
+ * Called on the thread of the main renderer while no shard renders. Reads the
+ * files here, so that the other threads do no file access, which Emscripten
+ * would proxy to the thread waiting for them.
  */
-static FT_Face open_face_in_memory(ASS_Renderer *shard, const char *path,
-                                   const char *postscript_name, int index)
+void ass_fonts_share(ASS_Renderer *priv)
 {
-    FontFile *file = load_font_file(shard->shard_parent, path);
-    if (!file)
-        return ass_face_open(shard->library, shard->ftlibrary, path,
-                             postscript_name, index);
+    for (ASS_Font *font = priv->fonts; font; font = font->next) {
+        if (!font->sources)
+            continue;
+        for (int i = font->n_shared; i < font->n_faces; i++) {
+            ASS_FaceSource *source = &font->sources[i];
+            if (source->path && !source->stream.func)
+                source->file = load_font_file(priv, source->path);
+        }
+        font->n_shared = font->n_faces;
+        for (int i = 0; i < font->n_faces; i++) {
+            FT_CharMap charmap = font->faces[i]->charmap;
+            font->sources[i].charmap = charmap ? FT_Get_Charmap_Index(charmap) : -1;
+        }
+    }
+}
 
+/**
+ * \brief Forget the fonts of the current font selector
+ * The fonts of all shards must be gone.
+ */
+void ass_fonts_unshare(ASS_Renderer *priv)
+{
+    priv->fonts = NULL;
+    font_files_free(priv);
+}
+
+static FT_Face open_shared_face(ASS_Font *font, const ASS_FaceSource *source)
+{
+    if (source->stream.func) {
+        ASS_FontStream stream = source->stream;
+        return ass_face_stream(font->library, font->ftlibrary, source->path,
+                               &stream, source->index);
+    }
+
+    FontFile *file = source->file;
     FT_Face face;
-    if (FT_New_Memory_Face(shard->ftlibrary, file->data, file->size,
-                           FFMAX(index, 0), &face))
+    if (!file || FT_New_Memory_Face(font->ftlibrary, file->data, file->size,
+                                    FFMAX(source->index, 0), &face))
         return NULL;
-    if (index >= 0 || face->num_faces == 1)
+    if (source->index >= 0 || face->num_faces == 1)
         return face;
 
     // See ass_face_open()
     int n_faces = face->num_faces;
     for (int i = 0;;) {
         const char *name = FT_Get_Postscript_Name(face);
-        if (name && postscript_name && !strcmp(name, postscript_name))
+        if (name && source->postscript_name && !strcmp(name, source->postscript_name))
             return face;
         FT_Done_Face(face);
-        if (++i >= n_faces || FT_New_Memory_Face(shard->ftlibrary, file->data,
+        if (++i >= n_faces || FT_New_Memory_Face(font->ftlibrary, file->data,
                                                  file->size, i, &face))
             return NULL;
     }
+}
+
+static bool set_face(ASS_Font *font, int uid, FT_Face face)
+{
+    int i = font->n_faces;
+    font->faces[i] = face;
+    font->faces_uid[i] = uid;
+    font->faces_arabic_charset[i] = detect_arabic_charset(face);
+    init_symbol_cache(face, &font->faces_symbol_cache[i]);
+    if (!ass_create_hb_font(font, i)) {
+        FT_Done_Face(face);
+        font->faces[i] = NULL;
+        return false;
+    }
+    font->faces_cmap_cache[i] = calloc(ASS_FONT_CMAP_CACHE_SIZE, sizeof(AssCmapEntry));
+    return true;
+}
+
+/**
+ * \brief Open the faces that the font of the main renderer has
+ * FT_Face is not thread-safe, so an event shard opens its own. They have the same
+ * order, as the first face with a glyph is used.
+ * \return false if the event has to be rendered by the main renderer
+ */
+static bool copy_faces(ASS_Font *font)
+{
+    const ASS_Font *main = font->main;
+    if (!main->sources)
+        return false;
+    while (font->n_faces < main->n_shared) {
+        int i = font->n_faces;
+        FT_Face face = open_shared_face(font, &main->sources[i]);
+        if (!face)
+            return false;
+        ass_charmap_magic(font->library, face);
+        set_font_metrics(face);
+        if (!set_face(font, main->faces_uid[i], face))
+            return false;
+        font->n_faces++;
+    }
+
+    for (int i = 0; i < font->n_faces; i++) {
+        FT_Face face = font->faces[i];
+        int charmap = main->sources[i].charmap;
+        if (charmap < 0 || charmap >= face->num_charmaps ||
+                face->charmap == face->charmaps[charmap])
+            continue;
+        FT_Set_Charmap(face, face->charmaps[charmap]);
+        if (font->faces_cmap_cache[i])
+            memset(font->faces_cmap_cache[i], 0,
+                   ASS_FONT_CMAP_CACHE_SIZE * sizeof(AssCmapEntry));
+    }
+    return true;
+}
+
+static void set_source(ASS_Font *font, const char *path, const char *postscript_name,
+                       int index, const ASS_FontStream *stream)
+{
+    if (!font->sources)
+        return;
+    font->sources[font->n_faces] = (ASS_FaceSource) {
+        .path = strdup(path),
+        .postscript_name = postscript_name ? strdup(postscript_name) : NULL,
+        .index = index,
+        .stream = *stream,
+    };
 }
 
 /**
  * \brief Select a face with the given charcode and add it to ASS_Font
  * \return index of the new face in font->faces, -1 if failed
  */
-static int add_face_unlocked(ASS_FontSelector *fontsel, ASS_Font *font, uint32_t ch)
+static int add_face(ASS_FontSelector *fontsel, ASS_Font *font, uint32_t ch)
 {
     char *path;
     char *postscript_name = NULL;
@@ -784,11 +889,8 @@ static int add_face_unlocked(ASS_FontSelector *fontsel, ASS_Font *font, uint32_t
         }
     }
 
-    // FT_Face is not thread-safe, so an event shard opens its own
-    ASS_Renderer *shard = font->renderer->shard_parent ? font->renderer : NULL;
-
-    if (!shard && ass_fontselect_get_shared_face(fontsel, uid, &face, &hb_font,
-                                       &arabic_charset, &metrics_set)) {
+    if (ass_fontselect_get_shared_face(fontsel, uid, &face, &hb_font,
+                                   &arabic_charset, &metrics_set)) {
         if (!metrics_set) {
             set_font_metrics(face);
             arabic_charset = detect_arabic_charset(face);
@@ -814,14 +916,13 @@ static int add_face_unlocked(ASS_FontSelector *fontsel, ASS_Font *font, uint32_t
         font->faces_cmap_cache[font->n_faces] =
             calloc(ASS_FONT_CMAP_CACHE_SIZE, sizeof(AssCmapEntry));
         report_face_opened(font, uid, face);
+        set_source(font, path, postscript_name, index, &stream);
         return font->n_faces++;
     }
 
     if (stream.func) {
         face = ass_face_stream(font->library, font->ftlibrary, path,
                                &stream, index);
-    } else if (shard) {
-        face = open_face_in_memory(shard, path, postscript_name, index);
     } else {
         face = ass_face_open(font->library, font->ftlibrary, path,
                              postscript_name, index);
@@ -835,22 +936,12 @@ static int add_face_unlocked(ASS_FontSelector *fontsel, ASS_Font *font, uint32_t
     ass_charmap_magic(font->library, face);
     set_font_metrics(face);
 
-    arabic_charset = detect_arabic_charset(face);
-    font->faces[font->n_faces] = face;
-    font->faces_uid[font->n_faces] = uid;
-    font->faces_arabic_charset[font->n_faces] = arabic_charset;
-    init_symbol_cache(face, &font->faces_symbol_cache[font->n_faces]);
-    if (!ass_create_hb_font(font, font->n_faces)) {
-        FT_Done_Face(face);
-        goto fail;
-    }
-    font->faces_cmap_cache[font->n_faces] =
-        calloc(ASS_FONT_CMAP_CACHE_SIZE, sizeof(AssCmapEntry));
-
-    if (!shard)
-        ass_fontselect_set_shared_face(fontsel, uid, face,
-                                       font->hb_fonts[font->n_faces],
-                                       arabic_charset);
+    if (!set_face(font, uid, face))
+        return -1;
+    ass_fontselect_set_shared_face(fontsel, uid, face,
+                                   font->hb_fonts[font->n_faces],
+                                   font->faces_arabic_charset[font->n_faces]);
+    set_source(font, path, postscript_name, index, &stream);
 
     ret = font->n_faces++;
 
@@ -858,12 +949,14 @@ fail:
     return ret;
 }
 
-static int add_face(ASS_FontSelector *fontsel, ASS_Font *font, uint32_t ch)
+static ASS_Font *find_main_font(ASS_Renderer *shard, const ASS_FontDesc *desc)
 {
-    ass_font_lock(font->renderer);
-    int ret = add_face_unlocked(fontsel, font, ch);
-    ass_font_unlock(font->renderer);
-    return ret;
+    for (ASS_Font *font = shard->shard_parent->fonts; font; font = font->next)
+        if (ass_string_equal(font->desc.family, desc->family) &&
+                font->desc.bold == desc->bold && font->desc.italic == desc->italic &&
+                font->desc.vertical == desc->vertical)
+            return font;
+    return NULL;
 }
 
 /**
@@ -871,7 +964,13 @@ static int add_face(ASS_FontSelector *fontsel, ASS_Font *font, uint32_t ch)
  */
 ASS_Font *ass_font_new(ASS_Renderer *render_priv, ASS_FontDesc *desc)
 {
-    ASS_Font *font = ass_cache_get(render_priv->cache.font_cache, desc, render_priv);
+    Cache *cache = render_priv->cache.font_cache;
+    if (render_priv->defer_fonts && !ass_cache_peek(cache, desc) &&
+            (!render_priv->shard_parent || !find_main_font(render_priv, desc))) {
+        render_priv->fonts_deferred = true;
+        return NULL;
+    }
+    ASS_Font *font = ass_cache_get(cache, desc, render_priv);
     if (!font)
         return NULL;
     if (font->library)
@@ -901,9 +1000,25 @@ size_t ass_font_construct(void *key, void *value, void *priv)
     font->desc.italic = desc->italic;
     font->desc.vertical = desc->vertical;
 
+    font->main = font->next = NULL;
+    font->n_shared = 0;
+    font->sources = NULL;
+
+    if (render_priv->shard_parent) {
+        font->main = find_main_font(render_priv, desc);
+        if (!font->main)
+            font->library = NULL;
+        return 1;
+    }
+
+    font->sources = calloc(ASS_FONT_MAX_FACES, sizeof(*font->sources));
     int error = add_face(render_priv->fontselect, font, 0);
-    if (error == -1)
+    if (error == -1) {
         font->library = NULL;
+        return 1;
+    }
+    font->next = render_priv->fonts;
+    render_priv->fonts = font;
     return 1;
 }
 
@@ -1035,6 +1150,21 @@ static inline uint32_t missing_hash(uint32_t symbol)
 #define MISSING_CACHE_MAX_CAP  16384u
 
 /**
+ * \brief Check if no font has the symbol, as far as it is known already
+ */
+static bool is_missing(const ASS_Font *font, uint32_t symbol, uint32_t epoch)
+{
+    if (font->missing_cache_epoch != epoch || !font->missing_cache_cap)
+        return false;
+    uint32_t mask = font->missing_cache_cap - 1;
+    for (uint32_t pos = missing_hash(symbol) & mask; font->missing_cache[pos];
+            pos = (pos + 1) & mask)
+        if (font->missing_cache[pos] == symbol)
+            return true;
+    return false;
+}
+
+/**
  * \brief Get glyph and face index
  * Finds a face that has the requested codepoint and returns both face
  * and glyph index.
@@ -1069,6 +1199,11 @@ int ass_font_get_index(ASS_FontSelector *fontsel, ASS_Font *font,
         *face_index = 0;
         return 0;
     }
+    if (font->main && !copy_faces(font)) {
+        font->renderer->fonts_deferred = true;
+        *face_index = 0;
+        return 0;
+    }
     if (font->n_faces == 0) {
         *face_index = 0;
         return 0;
@@ -1078,6 +1213,14 @@ int ass_font_get_index(ASS_FontSelector *fontsel, ASS_Font *font,
         index = ass_font_get_face_gid(font, i, symbol);
         if (index)
             *face_index = i;
+    }
+
+    if (index == 0 && font->renderer->defer_fonts) {
+        if (!is_missing(font->main ? font->main : font, symbol,
+                        ass_fontselect_epoch(fontsel)))
+            font->renderer->fonts_deferred = true;
+        *face_index = 0;
+        return 0;
     }
 
     if (index == 0) {
@@ -1253,7 +1396,18 @@ void ass_font_clear(ASS_Font *font)
         font->faces_cmap_cache[i] = NULL;
         if (font->faces[i])
             FT_Done_Face(font->faces[i]);
+        if (font->sources) {
+            free(font->sources[i].path);
+            free(font->sources[i].postscript_name);
+        }
     }
+    free(font->sources);
+    if (!font->main && font->library)
+        for (ASS_Font **p = &font->renderer->fonts; *p; p = &(*p)->next)
+            if (*p == font) {
+                *p = font->next;
+                break;
+            }
     ass_font_iconv_free(font);
     free(font->missing_cache);
     font->missing_cache = NULL;

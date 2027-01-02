@@ -473,13 +473,13 @@ struct ass_renderer {
     struct event_shards *shards;    // only in the main renderer
     ASS_Renderer *shard_parent;     // only in a shard
     struct font_file *font_files;   // files opened by shards, in the main renderer
+    ASS_Font *fonts;                // opened fonts, in the main renderer
+    bool defer_fonts;               // other threads are rendering, do not open fonts
+    bool fonts_deferred;            // the event needs a font that is not open yet
 };
 
 void ass_shards_drop_fonts(ASS_Renderer *priv);
 
-// Serialize access to the font selector between event shards
-void ass_font_lock(ASS_Renderer *priv);
-void ass_font_unlock(ASS_Renderer *priv);
 
 void ass_event_cache_clear(ASS_Renderer *priv);
 

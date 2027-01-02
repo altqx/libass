@@ -5382,6 +5382,10 @@ ass_render_event(RenderContext *state, ASS_Event *event,
             ass_resolve_base_direction(state->font_encoding));
     ass_shaper_find_runs(state->shaper, render_priv, text_info->glyphs,
             text_info->length);
+    if (render_priv->fonts_deferred) {
+        free_render_context(state);
+        return false;
+    }
     if (!ass_shaper_shape(state->shaper, text_info)) {
         ass_msg(render_priv->library, MSGL_ERR, "Failed to shape text");
         free_render_context(state);
@@ -6614,9 +6618,9 @@ static inline bool push_active_eid(ASS_Renderer *priv, int *n_active, int eid)
  * the others. Sorting, collision handling and change detection work on all
  * events together afterwards, in the same order as without shards.
  */
-#if !defined(_WIN32) && (!defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__))
+#if defined(HAVE_C11_ATOMICS) && !defined(_WIN32) && \
+    (!defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__))
 #define ENABLE_SHARDS 1
-#include <pthread.h>
 #include <stdatomic.h>
 #include <time.h>
 #else
@@ -6626,6 +6630,7 @@ static inline bool push_active_eid(ASS_Renderer *priv, int *n_active, int eid)
 #define MAX_SHARDS 8
 #define SHARD_MIN_EVENTS 3          // fewer events use intra-event batches
 #define SHARD_MIN_COST 3000         // us of work in the last frame
+#define SHARD_FONT_ROUNDS 3         // times to go on in parallel after opening a font
 #define SHARD_MAX_PROBE 5000        // us, always use all threads for longer frames
 #define SHARD_USELESS_FRAMES 8      // go back to one thread after this many
 #define SHARD_PROBE_FRAMES 64       // or, to compare again, after this many
@@ -6663,8 +6668,13 @@ static int render_serial(ASS_Renderer *priv, const int *eids, int n)
 
 #if ENABLE_SHARDS
 
+typedef enum {
+    EVENT_EMPTY,
+    EVENT_RENDERED,
+    EVENT_DEFERRED,     // needs a font that only the main renderer can open
+} EventResult;
+
 typedef struct event_shards {
-    pthread_mutex_t font_lock;
     int n_threads;
     ASS_Renderer *shard[MAX_SHARDS];    // [0] is the main renderer
     atomic_bool in_use[MAX_SHARDS];     // a thread renders with the shard
@@ -6672,12 +6682,12 @@ typedef struct event_shards {
     unsigned end[MAX_SHARDS];
     unsigned queued;                    // shards taking part in this frame
     const int *eids;
-    int *order;                         // indices into eids, grouped by shard
-    bool *rendered;
+    int *todo;                          // indices into eids
+    int *order;                         // the same, grouped by shard
+    uint8_t *result;                    // EventResult of each
     int order_cap;
     uint8_t *owner;                     // shard of each event of the track, +1
     int owner_cap;
-    long long busy[MAX_SHARDS];
     bool parallel;                      // the last frame used all threads
     long long cost;                     // us spent on events without threads
     int useless_frames, short_frames;   // since the last frame without threads
@@ -6689,25 +6699,6 @@ static long long time_us(void)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec * 1000000LL + ts.tv_nsec / 1000;
-}
-
-static EventShards *main_shards(ASS_Renderer *priv)
-{
-    return priv->shard_parent ? priv->shard_parent->shards : priv->shards;
-}
-
-void ass_font_lock(ASS_Renderer *priv)
-{
-    EventShards *shards = main_shards(priv);
-    if (shards)
-        pthread_mutex_lock(&shards->font_lock);
-}
-
-void ass_font_unlock(ASS_Renderer *priv)
-{
-    EventShards *shards = main_shards(priv);
-    if (shards)
-        pthread_mutex_unlock(&shards->font_lock);
 }
 
 static void shard_empty_caches(ASS_Renderer *shard, bool fonts)
@@ -6732,7 +6723,7 @@ void ass_shards_drop_fonts(ASS_Renderer *priv)
         for (int i = 1; i < MAX_SHARDS; i++)
             if (shards->shard[i])
                 shard_empty_caches(shards->shard[i], true);
-    ass_font_files_free(priv);
+    ass_fonts_unshare(priv);
 }
 
 static void shards_done(ASS_Renderer *priv)
@@ -6750,10 +6741,10 @@ static void shards_done(ASS_Renderer *priv)
         shard->user_override_style.FontName = NULL;
         ass_renderer_done(shard);
     }
-    ass_font_files_free(priv);
-    pthread_mutex_destroy(&shards->font_lock);
+    ass_fonts_unshare(priv);
+    free(shards->todo);
     free(shards->order);
-    free(shards->rendered);
+    free(shards->result);
     free(shards->owner);
     free(shards);
     priv->shards = NULL;
@@ -6812,20 +6803,26 @@ static bool shard_start_frame(ASS_Renderer *priv, int i, int n)
     return true;
 }
 
+static void render_position(ASS_Renderer *priv, ASS_Renderer *shard, unsigned index, int pos)
+{
+    EventShards *shards = priv->shards;
+    int eid = shards->eids[pos];
+    shards->owner[eid] = index + 1;
+    shard->fonts_deferred = false;
+    bool rendered = ass_render_event(&shard->state, priv->track->events + eid,
+                                     priv->eimg + pos);
+    shards->result[pos] = shard->fonts_deferred ? EVENT_DEFERRED :
+        rendered ? EVENT_RENDERED : EVENT_EMPTY;
+}
+
 static void render_queue(ASS_Renderer *priv, ASS_Renderer *shard, unsigned index, unsigned q)
 {
     EventShards *shards = priv->shards;
     unsigned i;
     while (atomic_load_explicit(&shards->next[q], memory_order_relaxed) < shards->end[q] &&
            (i = atomic_fetch_add_explicit(&shards->next[q], 1,
-                                          memory_order_relaxed)) < shards->end[q]) {
-        int pos = shards->order[i];
-        int eid = shards->eids[pos];
-        shards->owner[eid] = index + 1;
-        shards->rendered[pos] =
-            ass_render_event(&shard->state, priv->track->events + eid,
-                             priv->eimg + pos);
-    }
+                                          memory_order_relaxed)) < shards->end[q])
+        render_position(priv, shard, index, shards->order[i]);
 }
 
 static bool take_shard(EventShards *shards, unsigned i)
@@ -6842,7 +6839,6 @@ static void run_shards(void *data, unsigned index)
 {
     ASS_Renderer *priv = data;
     EventShards *shards = priv->shards;
-    long long start = time_us();
 
     // Shards are not bound to a thread. Render whole queues with the shard that
     // has the events in its cache, also those of threads that did not wake up yet.
@@ -6864,7 +6860,6 @@ static void run_shards(void *data, unsigned index)
         leave_shard(shards, i);
         break;
     }
-    shards->busy[index] = time_us() - start;
 }
 
 static bool reserve_shard_queues(EventShards *shards, int n, int n_events)
@@ -6874,7 +6869,8 @@ static bool reserve_shard_queues(EventShards *shards, int n, int n_events)
         if (cap <= INT_MAX / 2)
             cap = FFMAX(cap, FFMIN(2 * (long long) shards->order_cap, INT_MAX));
         if (!ASS_REALLOC_ARRAY(shards->order, cap) ||
-            !ASS_REALLOC_ARRAY(shards->rendered, cap))
+            !ASS_REALLOC_ARRAY(shards->todo, cap) ||
+            !ASS_REALLOC_ARRAY(shards->result, cap))
             return false;
         shards->order_cap = cap;
     }
@@ -6892,19 +6888,76 @@ static bool reserve_shard_queues(EventShards *shards, int n, int n_events)
  * \brief Find new events with far more text than the others
  * \param large in order, room for MAX_SHARDS
  */
-static int find_large_events(ASS_Renderer *priv, const int *eids, int n, int *large)
+static int find_large_events(ASS_Renderer *priv, int n, int *large)
 {
-    const ASS_Event *events = priv->track->events;
+    const EventShards *shards = priv->shards;
     size_t total = 0;
-    for (int i = 0; i < n; i++)
-        total += events[eids[i]].Text ? strlen(events[eids[i]].Text) : 0;
+    for (int i = 0; i < n; i++) {
+        const char *text = priv->track->events[shards->eids[shards->todo[i]]].Text;
+        total += text ? strlen(text) : 0;
+    }
     size_t min = FFMAX(4 * (total / n), 1000);
     int count = 0;
-    for (int i = 0; i < n && count < MAX_SHARDS && total >= min; i++)
-        if (!priv->shards->owner[eids[i]] && events[eids[i]].Text &&
-                strlen(events[eids[i]].Text) >= min)
+    for (int i = 0; i < n && count < MAX_SHARDS && total >= min; i++) {
+        int eid = shards->eids[shards->todo[i]];
+        const char *text = priv->track->events[eid].Text;
+        if (!shards->owner[eid] && text && strlen(text) >= min)
             large[count++] = i;
+    }
     return count;
+}
+
+/**
+ * \brief Render the n events in todo with n_shards shards
+ */
+static void render_todo(ASS_Renderer *priv, const FrameBatch *batch,
+                        int n, int n_shards, bool parallel)
+{
+    EventShards *shards = priv->shards;
+    const int *todo = shards->todo, *eids = shards->eids;
+
+    // A large drawing can need as much time as all other events of a shard.
+    // Start with these, each on another shard.
+    int large[MAX_SHARDS], n_large = parallel ? find_large_events(priv, n, large) : 0;
+    for (int i = 0; i < n_large; i++)
+        shards->owner[eids[todo[large[i]]]] = i % n_shards + 1;
+
+    // Events without an owner are spread in contiguous runs, as neighbours
+    // are likely to have glyphs and clips in common.
+    unsigned count[MAX_SHARDS + 1] = {0};
+    for (int i = 0; i < n; i++) {
+        uint8_t *owner = &shards->owner[eids[todo[i]]];
+        if (!*owner || *owner > n_shards)
+            *owner = parallel ? (long long) i * n_shards / n + 1 : 1;
+        count[*owner]++;
+    }
+    for (int i = 0; i < n_shards; i++) {
+        count[i + 1] += count[i];
+        atomic_store_explicit(&shards->next[i], count[i], memory_order_relaxed);
+        shards->end[i] = count[i + 1];
+    }
+    for (int i = 0; i < n_large; i++)
+        shards->order[count[shards->owner[eids[todo[large[i]]]] - 1]++] = todo[large[i]];
+    for (int i = 0, k = 0; i < n; i++) {
+        if (k < n_large && i == large[k])
+            k++;
+        else
+            shards->order[count[shards->owner[eids[todo[i]]] - 1]++] = todo[i];
+    }
+    shards->queued = n_shards;
+
+    ass_fonts_share(priv);
+    for (int i = 0; i < n_shards; i++)
+        shards->shard[i]->defer_fonts = true;
+    if (!parallel) {
+        for (int i = 0; i < n_shards; i++)
+            render_queue(priv, shards->shard[i], i, i);
+    } else if (batch->dispatch(batch->opaque, run_shards, priv, n_shards)) {
+        // Nothing is left to do for shards that did run
+        for (int i = 0; i < n_shards; i++)
+            run_shards(priv, i);
+    }
+    priv->defer_fonts = false;
 }
 
 /**
@@ -6934,60 +6987,46 @@ static int render_sharded(ASS_Renderer *priv, const int *eids, int n, bool paral
         return -1;
     }
 
-    // A large drawing can need as much time as all other events of a shard.
-    // Start with these, each on another shard.
-    int large[MAX_SHARDS], n_large = parallel ? find_large_events(priv, eids, n, large) : 0;
-    for (int i = 0; i < n_large; i++)
-        shards->owner[eids[large[i]]] = i % n_shards + 1;
-
-    // Events without an owner are spread in contiguous runs, as neighbours
-    // are likely to have glyphs and clips in common.
-    unsigned count[MAX_SHARDS + 1] = {0};
-    for (int i = 0; i < n; i++) {
-        uint8_t *owner = &shards->owner[eids[i]];
-        if (!*owner || *owner > n_shards)
-            *owner = parallel ? (long long) i * n_shards / n + 1 : 1;
-        count[*owner]++;
-    }
-    for (int i = 0; i < n_shards; i++) {
-        count[i + 1] += count[i];
-        atomic_store_explicit(&shards->next[i], count[i], memory_order_relaxed);
-        shards->end[i] = count[i + 1];
-    }
-    for (int i = 0; i < n_large; i++)
-        shards->order[count[shards->owner[eids[large[i]]] - 1]++] = large[i];
-    for (int i = 0, k = 0; i < n; i++) {
-        if (k < n_large && i == large[k])
-            k++;
-        else
-            shards->order[count[shards->owner[eids[i]] - 1]++] = i;
-    }
-
+    long long start = time_us();
     shards->eids = eids;
-    shards->queued = n_shards;
-
-    // Shards render every event completely, without intra-event batches
+    for (int i = 0; i < n; i++)
+        shards->todo[i] = i;
     FrameBatch *batch = priv->batch;
-    CacheStore cache = priv->cache;
-    priv->batch = NULL;
+    priv->batch = NULL;     // no batches within events, they refer to eimg
+    size_t tags_max_size = priv->cache.tags_max_size;
     priv->cache.tags_max_size = TAGS_CACHE_MAX_SIZE / n_shards;
-    if (!parallel) {
-        for (int i = 0; i < n_shards; i++)
-            render_queue(priv, shards->shard[i], i, i);
-    } else if (batch->dispatch(batch->opaque, run_shards, priv, n_shards)) {
-        // Nothing is left to do for shards that did run
-        for (int i = 0; i < n_shards; i++)
-            run_shards(priv, i);
+
+    // Shards do not open fonts. The main renderer does, in the order of events:
+    // a font uses the first of its faces that has a glyph, so events that did not
+    // need a new one look the same as if all had been rendered in order.
+    int left = n;
+    for (int round = 0;; round++) {
+        render_todo(priv, batch, left, n_shards, parallel);
+        int deferred = 0;
+        for (int i = 0; i < left; i++)
+            if (shards->result[shards->todo[i]] == EVENT_DEFERRED)
+                shards->todo[deferred++] = shards->todo[i];
+        left = deferred;
+        if (!left)
+            break;
+
+        // The next ones often need the same font
+        bool retry = left > SHARD_MIN_EVENTS && round < SHARD_FONT_ROUNDS;
+        int count = retry ? 1 : left;
+        for (int i = 0; i < count; i++)
+            render_position(priv, priv, 0, shards->todo[i]);
+        if (!retry)
+            break;
+        left--;
+        memmove(shards->todo, shards->todo + 1, left * sizeof(*shards->todo));
     }
-    priv->cache.tags_max_size = cache.tags_max_size;
+    priv->cache.tags_max_size = tags_max_size;
     priv->batch = batch;
 
     if (parallel) {
         // More threads can also be slower, as each fills its own caches. Short
         // frames go back to one thread from time to time to compare.
-        long long time = 0;
-        for (int i = 0; i < n_shards; i++)
-            time = FFMAX(time, shards->busy[i]);
+        long long time = time_us() - start;
         shards->parallel = true;
         if (time < SHARD_MAX_PROBE) {
             if (4 * time > 3 * shards->cost)
@@ -7002,7 +7041,7 @@ static int render_sharded(ASS_Renderer *priv, const int *eids, int n, bool paral
 
     int cnt = 0;
     for (int i = 0; i < n; i++) {
-        if (!shards->rendered[i])
+        if (shards->result[i] != EVENT_RENDERED)
             continue;
         if (cnt != i)
             priv->eimg[cnt] = priv->eimg[i];
@@ -7019,7 +7058,9 @@ static int render_active_events(ASS_Renderer *priv, const int *eids, int n)
     mark_repeated_text(priv, eids, n);
     EventShards *shards = priv->shards;
     if (!priv->batch || !shards || shards->n_threads < 2 ||
-            priv->glyph_run_callback)
+            priv->glyph_run_callback ||
+            priv->library->font_diagnostics.glyph_missing ||
+            priv->library->font_diagnostics.glyph_simulated)
         return render_serial(priv, eids, n);
 
     // Events stay with the shard that has them in its cache, also when the
@@ -7052,10 +7093,6 @@ void ass_set_frame_threads(ASS_Renderer *priv, int threads)
         EventShards *shards = calloc(1, sizeof(*shards));
         if (!shards)
             return;
-        if (pthread_mutex_init(&shards->font_lock, NULL)) {
-            free(shards);
-            return;
-        }
         shards->shard[0] = priv;
         priv->shards = shards;
     }
@@ -7064,9 +7101,11 @@ void ass_set_frame_threads(ASS_Renderer *priv, int threads)
 
 #else
 
-void ass_font_lock(ASS_Renderer *priv) {}
-void ass_font_unlock(ASS_Renderer *priv) {}
-void ass_shards_drop_fonts(ASS_Renderer *priv) {}
+void ass_shards_drop_fonts(ASS_Renderer *priv)
+{
+    ass_fonts_unshare(priv);
+}
+
 static void shards_done(ASS_Renderer *priv) {}
 void ass_set_frame_threads(ASS_Renderer *priv, int threads) {}
 
