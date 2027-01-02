@@ -702,6 +702,23 @@ void ass_set_frame_dispatch(ASS_Renderer *priv, ASS_FrameDispatch dispatch,
                             void *opaque);
 
 /**
+ * \brief Let whole events be rendered in parallel through the dispatcher.
+ * \param priv renderer handle
+ * \param threads number of events to render at the same time, including the
+ * thread calling ass_render_frame(); up to 8. 1 (the default) only runs jobs
+ * within events in parallel.
+ *
+ * Takes effect while a dispatcher is set with ass_set_frame_dispatch(), which
+ * should then run jobs concurrently on at least this many threads.
+ * The rendered frame is the same for any number of threads. Every additional
+ * thread has its own caches; the limits of ass_set_cache_limits() are divided
+ * between them. The message callback of the library may be called from any of
+ * the threads. Does nothing where libass is built without pthreads.
+ */
+#define LIBASS_HAS_FRAME_THREADS 1
+void ass_set_frame_threads(ASS_Renderer *priv, int threads);
+
+/**
  * \brief Render a frame, producing a list of ASS_Image.
  * \param priv renderer handle
  * \param track subtitle track

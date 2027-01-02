@@ -56,6 +56,7 @@ struct ass_iconv_cache;
 
 struct ass_font {
     ASS_FontDesc desc;
+    ASS_Renderer *renderer;
     ASS_Library *library;
     FT_Library ftlibrary;
     int faces_uid[ASS_FONT_MAX_FACES];
@@ -97,5 +98,7 @@ FT_Face ass_face_open(ASS_Library *lib, FT_Library ftlib, const char *path,
                       const char *postscript_name, int index);
 FT_Face ass_face_stream(ASS_Library *lib, FT_Library ftlib, const char *name,
                         const ASS_FontStream *stream, int index);
+
+void ass_font_files_free(ASS_Renderer *priv);
 
 #endif                          /* LIBASS_FONT_H */

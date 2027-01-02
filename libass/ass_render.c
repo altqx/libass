@@ -182,6 +182,7 @@ ASS_Renderer *ass_renderer_init(ASS_Library *library)
     priv->cache.glyph_max = GLYPH_CACHE_MAX;
     priv->cache.bitmap_max_size = BITMAP_CACHE_MAX_SIZE;
     priv->cache.composite_max_size = COMPOSITE_CACHE_MAX_SIZE;
+    priv->cache.tags_max_size = TAGS_CACHE_MAX_SIZE;
 
     if (!render_context_init(&priv->state, priv))
         goto fail;
@@ -205,6 +206,8 @@ fail:
     return NULL;
 }
 
+static void shards_done(ASS_Renderer *priv);
+
 void ass_renderer_done(ASS_Renderer *render_priv)
 {
     if (!render_priv)
@@ -224,6 +227,8 @@ void ass_renderer_done(ASS_Renderer *render_priv)
         free(pooled);
         pooled = next;
     }
+    // Needs the font selector and font files, and must outlive the images
+    shards_done(render_priv);
 
     render_context_done(&render_priv->state);
 
@@ -316,6 +321,7 @@ static ASS_Image *my_draw_bitmap_shared(ASS_Renderer *render_priv,
     img->result.next = NULL;
     img->result.type = type;
 
+    img->owner = render_priv;
     img->source = source;
     ass_cache_inc_ref(source);
     img->shared_buf = shared_buf;
@@ -920,16 +926,33 @@ void ass_set_frame_dispatch(ASS_Renderer *priv, ASS_FrameDispatch dispatch,
     }
 }
 
+/**
+ * \brief Copy a bitmap without the part that the clip mask covers
+ * Does a few rows at a time, so that they are still in the cache for the mask.
+ */
+static void inverse_clip(const BitmapEngine *engine, uint8_t *dst, const uint8_t *src,
+                         ptrdiff_t stride, size_t bytes,
+                         const uint8_t *mask, ptrdiff_t mask_stride,
+                         int left, int top, int w, int h)
+{
+    int rows = FFMAX(1, 32768 / stride);
+    for (int y = 0; (size_t) y * stride < bytes; y += rows) {
+        size_t offset = (size_t) y * stride;
+        memcpy(dst + offset, src + offset, FFMIN((size_t) rows * stride, bytes - offset));
+        int start = FFMAX(y, top), end = FFMIN(y + rows, top + h);
+        if (start < end)
+            ENGINE_CALL(engine, imul_bitmaps, dst + start * stride + left, stride,
+                        mask + (start - top) * mask_stride, mask_stride, w, end - start);
+    }
+}
+
 static void run_clip(void *data, unsigned index)
 {
     const FrameBatch *batch = data;
     const ClipJob *job = &batch->clips[index];
     if (job->inverse) {
-        memcpy(job->dst, job->src, job->copy_bytes);
-        ENGINE_CALL(batch->engine, imul_bitmaps,
-                    job->dst + (ptrdiff_t) job->atop * job->dst_stride + job->aleft,
-                    job->dst_stride, job->mask, job->mask_stride,
-                    job->w, job->h);
+        inverse_clip(batch->engine, job->dst, job->src, job->dst_stride, job->copy_bytes,
+                     job->mask, job->mask_stride, job->aleft, job->atop, job->w, job->h);
     } else {
         ENGINE_CALL(batch->engine, mul_bitmaps, job->dst, job->dst_stride,
                     job->src, job->src_stride, job->mask, job->mask_stride,
@@ -999,6 +1022,29 @@ static void compute_event_bitmaps_bbox(const ImageContext *context,
     *uy1 = FFMIN(y1, sy1);
 }
 
+/**
+ * \brief Get a box that holds the whole vector clip, in screen pixels
+ */
+static bool vector_clip_bounds(const BitmapHashKey *key, double tm[3][3], ASS_Vector pos,
+                               int64_t *x0, int64_t *y0, int64_t *x1, int64_t *y1)
+{
+    const ASS_Rect *cb = &key->outline->cbox;
+    double ax0 = cb->x_min * tm[0][0] + tm[0][2];
+    double ax1 = cb->x_max * tm[0][0] + tm[0][2];
+    double ay0 = cb->y_min * tm[1][1] + tm[1][2];
+    double ay1 = cb->y_max * tm[1][1] + tm[1][2];
+    double tx_min = FFMIN(ax0, ax1), tx_max = FFMAX(ax0, ax1);
+    double ty_min = FFMIN(ay0, ay1), ty_max = FFMAX(ay0, ay1);
+
+    if (!(tx_min > -1e9 && tx_max < 1e9 && ty_min > -1e9 && ty_max < 1e9))
+        return false;
+    *x0 = (int64_t) pos.x + (((int32_t) floor(tx_min) - 1) >> 6);
+    *y0 = (int64_t) pos.y + (((int32_t) floor(ty_min) - 1) >> 6);
+    *x1 = (int64_t) pos.x + (((int32_t) ceil(tx_max) + 127) >> 6);
+    *y1 = (int64_t) pos.y + (((int32_t) ceil(ty_max) + 127) >> 6);
+    return true;
+}
+
 static void resolve_vector_clip(RenderContext *state, ImageContext *context,
                                 BitmapHashKey *key, ASS_Vector pos)
 {
@@ -1029,19 +1075,8 @@ static void resolve_vector_clip(RenderContext *state, ImageContext *context,
 
     double tm[3][3];
     restore_transform(tm, key);
-    double ax0 = cb->x_min * tm[0][0] + tm[0][2];
-    double ax1 = cb->x_max * tm[0][0] + tm[0][2];
-    double ay0 = cb->y_min * tm[1][1] + tm[1][2];
-    double ay1 = cb->y_max * tm[1][1] + tm[1][2];
-    double tx_min = FFMIN(ax0, ax1), tx_max = FFMAX(ax0, ax1);
-    double ty_min = FFMIN(ay0, ay1), ty_max = FFMAX(ay0, ay1);
-
-    if (tx_min > -1e9 && tx_max < 1e9 && ty_min > -1e9 && ty_max < 1e9) {
-        int64_t cx0_64 = (int64_t) pos.x + (((int32_t) floor(tx_min) - 1) >> 6);
-        int64_t cy0_64 = (int64_t) pos.y + (((int32_t) floor(ty_min) - 1) >> 6);
-        int64_t cx1_64 = (int64_t) pos.x + (((int32_t) ceil(tx_max) + 127) >> 6);
-        int64_t cy1_64 = (int64_t) pos.y + (((int32_t) ceil(ty_max) + 127) >> 6);
-
+    int64_t cx0_64, cy0_64, cx1_64, cy1_64;
+    if (vector_clip_bounds(key, tm, pos, &cx0_64, &cy0_64, &cx1_64, &cy1_64)) {
         int64_t ix0_64 = FFMAX((int64_t) ux0, cx0_64);
         int64_t iy0_64 = FFMAX((int64_t) uy0, cy0_64);
         int64_t ix1_64 = FFMIN((int64_t) ux1, cx1_64);
@@ -1117,11 +1152,13 @@ static inline int32_t ceil_align(int32_t v, int32_t align)
     return floor_align(v + align - 1, align);
 }
 
-static void prepare_vector_clip(RenderContext *state, ImageContext *context,
-                                bool defer_raster)
+/**
+ * \brief Look up the outline of the vector clip and its place on the screen
+ */
+static bool vector_clip_key(RenderContext *state, BitmapHashKey *key, ASS_Vector *pos)
 {
     if (!state->clip_drawing_text.str)
-        return;
+        return false;
 
     ASS_Renderer *render_priv = state->renderer;
 
@@ -1135,18 +1172,25 @@ static void prepare_vector_clip(RenderContext *state, ImageContext *context,
     m[0][2] = int_to_d6(render_priv->settings.left_margin);
     m[1][2] = int_to_d6(render_priv->settings.top_margin);
 
-    ASS_Vector pos;
-    BitmapHashKey key;
     if (state->clip_drawing_outline) {
-        key.outline = state->clip_drawing_outline;
+        key->outline = state->clip_drawing_outline;
     } else {
         OutlineHashKey ol_key;
         ol_key.type = OUTLINE_DRAWING;
         ol_key.u.drawing.text = state->clip_drawing_text;
-        key.outline = ass_cache_get(render_priv->cache.outline_cache, &ol_key, render_priv);
+        key->outline = ass_cache_get(render_priv->cache.outline_cache, &ol_key, render_priv);
     }
-    if (!key.outline || !key.outline->valid ||
-            !quantize_transform(m, &pos, NULL, true, &key, NULL, NULL))
+    return key->outline && key->outline->valid &&
+           quantize_transform(m, pos, NULL, true, key, NULL, NULL);
+}
+
+static void prepare_vector_clip(RenderContext *state, ImageContext *context,
+                                bool defer_raster)
+{
+    ASS_Renderer *render_priv = state->renderer;
+    ASS_Vector pos;
+    BitmapHashKey key;
+    if (!vector_clip_key(state, &key, &pos))
         return;
 
     // Fast path: if already in bitmap_cache, bind immediately even for deferred MT events.
@@ -1193,7 +1237,8 @@ static SharedBitmapBuf *reuse_clip(ASS_Renderer *render_priv, ASS_ImagePriv *img
     while (cur && seen < CLIP_REUSE_LOOKAHEAD) {
         ASS_ImagePriv *old = (ASS_ImagePriv *) cur;
         cur = old->result.next;
-        if (!old->composite_id)
+        // Cache ids and buffers are only meaningful within one event shard
+        if (old->owner != render_priv || !old->composite_id)
             continue;
         if (!seen)
             render_priv->prev_clip_cursor = &old->result;
@@ -1323,10 +1368,8 @@ static void blend_vector_clip(ImageContext *state, ASS_Image *head)
                         queued_clip_job = false;
                     }
                 } else {
-                    memcpy(nbuffer, abuffer, copy_bytes);
-                    ENGINE_CALL(&render_priv->engine, imul_bitmaps,
-                                nbuffer + atop * as + aleft, as,
-                                mask, bs, w, h);
+                    inverse_clip(&render_priv->engine, nbuffer, abuffer, as, copy_bytes,
+                                 mask, bs, aleft, atop, w, h);
                 }
             }
         } else {
@@ -3386,6 +3429,116 @@ static double restore_blur(int qblur)
     return sigma * sigma;
 }
 
+static inline void rectangle_combine(ASS_Rect *rect, const Bitmap *bm, ASS_Vector pos)
+{
+    pos.x += bm->left;
+    pos.y += bm->top;
+    rectangle_update(rect, pos.x, pos.y, pos.x + bm->w, pos.y + bm->h);
+}
+
+// A longer event can move or change its clip. Then it is faster to keep the whole
+// text in the cache than to leave out glyphs.
+#define DROP_MAX_DURATION 200
+
+/**
+ * \brief Find the events that only differ in clip and color from one before them
+ * A gradient has many of them. They share the whole blurred text, which is
+ * faster than to blur a part of it for each.
+ */
+static void mark_repeated_text(ASS_Renderer *priv, const int *eids, int n)
+{
+    uint32_t last[8] = {0};
+    for (int i = 0; i < n; i++) {
+        ASS_Event *event = priv->track->events + eids[i];
+        priv->eimg[i].repeated_text = false;
+        uint32_t hash = 0;
+        if (event->Duration < DROP_MAX_DURATION) {
+            hash = 1;
+            for (const char *p = event->Text; p && *p; p++) {
+                // colors are between two &
+                const char *end = *p == '&' ? strchr(p + 1, '&') :
+                    *p == '\\' && !strncmp(p, "\\clip(", 6) ? strchr(p, ')') : NULL;
+                if (end)
+                    p = end;
+                hash = hash * 33 + (unsigned char) *p;
+            }
+            hash |= 1;
+            for (int j = 1; j <= FFMIN(i, 8); j++)
+                if (last[(i - j) & 7] == hash)
+                    priv->eimg[i - j].repeated_text = priv->eimg[i].repeated_text = true;
+        }
+        last[i & 7] = hash;
+    }
+}
+
+/**
+ * \brief Get the box that the clips of a short event leave visible
+ * \return false if the whole text has to be rendered
+ */
+static bool get_visible_box(RenderContext *state, bool repeated_text, ASS_Rect *box)
+{
+    // Cached images of other kinds can be used with another position
+    if (state->event->Duration >= DROP_MAX_DURATION || repeated_text || state->clip_mode ||
+            (state->event_cache_kind != EVENT_CACHE_NONE &&
+             state->event_cache_kind != EVENT_CACHE_STATIC))
+        return false;
+
+    *box = (ASS_Rect) { state->clip_x0, state->clip_y0, state->clip_x1, state->clip_y1 };
+    BitmapHashKey key;
+    ASS_Vector pos;
+    if (!state->clip_drawing_mode && vector_clip_key(state, &key, &pos)) {
+        double tm[3][3];
+        int64_t x0, y0, x1, y1;
+        restore_transform(tm, &key);
+        const ASS_Rect *cb = &key.outline->cbox;
+        if (cb->x_min <= cb->x_max && cb->y_min <= cb->y_max &&
+                vector_clip_bounds(&key, tm, pos, &x0, &y0, &x1, &y1)) {
+            box->x_min = FFMAX(box->x_min, x0);
+            box->y_min = FFMAX(box->y_min, y0);
+            box->x_max = FFMIN(box->x_max, x1);
+            box->y_max = FFMIN(box->y_max, y1);
+        }
+    }
+    return true;
+}
+
+/**
+ * \brief Leave out the glyphs that are completely outside of the visible box
+ */
+static void drop_hidden_glyphs(CompositeHashKey *key, const ASS_Rect *box)
+{
+    FilterDesc *filter = &key->filter;
+    double r2 = FFMAX(restore_blur(filter->blur_x), restore_blur(filter->blur_y));
+    // A larger blur depends on more bits of the corner, an opaque box has 2 corners
+    if (r2 > 136 || filter->flags & FILTER_BORDER_STYLE_3)
+        return;
+
+    // The blur filter reaches less than this, also when it is downscaled
+    int margin = 8.2 * sqrt(r2) + 12 + filter->be +
+        FFMAX(abs(filter->shadow.x), abs(filter->shadow.y)) / 64;
+    bool border = filter->flags & FILTER_NONZERO_BORDER;
+    ASS_Rect all;
+    rectangle_reset(&all);
+    size_t count = 0;
+    for (size_t i = 0; i < key->bitmap_count; i++) {
+        const BitmapRef *ref = &key->bitmaps[i];
+        const Bitmap *bm = border ? ref->bm_o : ref->bm;
+        ASS_Rect rect;
+        rectangle_reset(&rect);
+        if (bm) {
+            rectangle_combine(&rect, bm, border ? ref->pos_o : ref->pos);
+            rectangle_update(&all, rect.x_min, rect.y_min, rect.x_max, rect.y_max);
+        }
+        if (!bm || (rect.x_max > box->x_min - margin && rect.x_min < box->x_max + margin &&
+                    rect.y_max > box->y_min - margin && rect.y_min < box->y_max + margin))
+            key->bitmaps[count++] = *ref;
+    }
+    // Dither and downscaling start at the corner of the whole text, keep it modulo 4
+    if (count < key->bitmap_count && r2 > 0)
+        filter->corner = (ASS_Vector) { 4 + (all.x_min & 3), 4 + (all.y_min & 3) };
+    key->bitmap_count = count;
+}
+
 typedef struct {
     ASS_Renderer *renderer;
     FrameBatch *batch;
@@ -3393,7 +3546,7 @@ typedef struct {
 
 static void flush_events(ASS_Renderer *priv);
 
-static void render_and_combine_glyphs(RenderContext *state,
+static void render_and_combine_glyphs(RenderContext *state, bool repeated_text,
                                       double device_x, double device_y)
 {
     ASS_Renderer *render_priv = state->renderer;
@@ -3503,6 +3656,7 @@ static void render_and_combine_glyphs(RenderContext *state,
                     filter->shadow.y = (y + (shadow_mask_y >> 1)) & ~shadow_mask_y;
                 } else
                     filter->shadow.x = filter->shadow.y = 0;
+                filter->corner = (ASS_Vector) {0};
 
                 current_info->x = current_info->y = INT_MAX;
                 current_info->image = NULL;
@@ -3608,6 +3762,8 @@ static void render_and_combine_glyphs(RenderContext *state,
     if (nb_bitmaps > RUN_BATCH_CAPACITY || state->border_style == 4)
         batch = NULL;
     CompositeRequest request = {render_priv, batch};
+    ASS_Rect box;
+    bool drop = get_visible_box(state, repeated_text, &box);
     for (int i = 0; i < nb_bitmaps; i++) {
         CombinedBitmapInfo *info = &combined_info[i];
         if (!info->bitmap_count)
@@ -3630,17 +3786,15 @@ static void render_and_combine_glyphs(RenderContext *state,
         key.filter = info->filter;
         key.bitmap_count = info->bitmap_count;
         key.bitmaps = bitmaps;
+        if (drop)
+            drop_hidden_glyphs(&key, &(ASS_Rect) { box.x_min - info->x, box.y_min - info->y,
+                                                   box.x_max - info->x, box.y_max - info->y });
+        if (!key.bitmap_count)
+            continue;
         info->image = ass_cache_get(render_priv->cache.composite_cache, &key, &request);
     }
 
     text_info->n_bitmaps = nb_bitmaps;
-}
-
-static inline void rectangle_combine(ASS_Rect *rect, const Bitmap *bm, ASS_Vector pos)
-{
-    pos.x += bm->left;
-    pos.y += bm->top;
-    rectangle_update(rect, pos.x, pos.y, pos.x + bm->w, pos.y + bm->h);
 }
 
 /*
@@ -3697,13 +3851,21 @@ static void build_composite(const BitmapEngine *engine, BlurContext *blur,
     }
 
     int flags = k->filter.flags;
+    ASS_Vector corner = k->filter.corner;
+    if (corner.x) {
+        ASS_Rect *r = flags & FILTER_NONZERO_BORDER ? &rect_o : &rect;
+        r->x_min -= (r->x_min - corner.x) & 3;
+        r->y_min -= (r->y_min - corner.y) & 3;
+    }
+    bool same_size = !corner.x;
     double r2x = restore_blur(k->filter.blur_x);
     double r2y = restore_blur(k->filter.blur_y);
     bool will_blur_bm = (!(flags & FILTER_NONZERO_BORDER) || (flags & FILTER_BORDER_STYLE_3)) &&
                         (k->filter.be > 0 || r2x > 0.001 || r2y > 0.001);
 
+    bool bm_blurred = false, bm_o_blurred = false;
     int bord = ass_be_padding(k->filter.be);
-    if (!bord && n_bm == 1) {
+    if (!bord && n_bm == 1 && (same_size || flags & FILTER_NONZERO_BORDER)) {
         if (!will_blur_bm) {
             // Zero-copy alias: k->bitmaps[i].bm is ref-counted for the lifetime of CompositeHashKey.
             v->bm = *last->bm;
@@ -3711,7 +3873,9 @@ static void build_composite(const BitmapEngine *engine, BlurContext *blur,
             v->bm.top  += last->pos.y;
             v->shared_flags |= COMPOSITE_BM_SHARED;
         } else {
-            ass_copy_bitmap(engine, &v->bm, last->bm);
+            bm_blurred = ass_gaussian_blur_to(engine, blur, &v->bm, last->bm, r2x, r2y);
+            if (!bm_blurred)
+                ass_copy_bitmap(engine, &v->bm, last->bm);
             v->bm.left += last->pos.x;
             v->bm.top  += last->pos.y;
         }
@@ -3736,8 +3900,10 @@ static void build_composite(const BitmapEngine *engine, BlurContext *blur,
                         src->w, src->h);
         }
     }
-    if (!bord && n_bm_o == 1) {
-        ass_copy_bitmap(engine, &v->bm_o, last_o->bm_o);
+    if (!bord && n_bm_o == 1 && same_size) {
+        bm_o_blurred = ass_gaussian_blur_to(engine, blur, &v->bm_o, last_o->bm_o, r2x, r2y);
+        if (!bm_o_blurred)
+            ass_copy_bitmap(engine, &v->bm_o, last_o->bm_o);
         v->bm_o.left += last_o->pos_o.x;
         v->bm_o.top  += last_o->pos_o.y;
     } else if (n_bm_o && ass_alloc_bitmap(engine, &v->bm_o,
@@ -3762,11 +3928,12 @@ static void build_composite(const BitmapEngine *engine, BlurContext *blur,
         }
     }
 
-    if (!(flags & FILTER_NONZERO_BORDER) || (flags & FILTER_BORDER_STYLE_3))
+    if (will_blur_bm && !bm_blurred)
         ass_synth_blur(engine, blur,
                        &v->bm, k->filter.be, r2x, r2y);
-    ass_synth_blur(engine, blur,
-                   &v->bm_o, k->filter.be, r2x, r2y);
+    if (!bm_o_blurred)
+        ass_synth_blur(engine, blur,
+                       &v->bm_o, k->filter.be, r2x, r2y);
 
     if (!(flags & FILTER_FILL_IN_BORDER) && !(flags & FILTER_FILL_IN_SHADOW))
         ass_fix_outline(engine, &v->bm, &v->bm_o);
@@ -5444,7 +5611,7 @@ ass_render_event(RenderContext *state, ASS_Event *event,
         }
     }
 
-    render_and_combine_glyphs(state, device_x, device_y);
+    render_and_combine_glyphs(state, event_images->repeated_text, device_x, device_y);
 
     memset(event_images, 0, sizeof(*event_images));
     // VSFilter does *not* shift lines with a border > margin to be within the
@@ -6002,6 +6169,8 @@ static ASS_Image *ass_free_image(ASS_Renderer *render_priv, ASS_Image *img) {
     ASS_Image *next = img->next;
 
     ASS_ImagePriv *priv = (ASS_ImagePriv *) img;
+    // Image nodes go back to the event shard that allocates them
+    render_priv = priv->owner;
     ass_cache_dec_ref(priv->source);
     ass_aligned_free(priv->buffer);
     shared_buf_dec(priv->shared_buf);
@@ -6430,31 +6599,486 @@ static inline bool push_active_eid(ASS_Renderer *priv, int *n_active, int eid)
     return true;
 }
 
-/**
- * \brief Render an event into the next free entry of priv->eimg.
- * \return false if priv->eimg could not be grown
+/*
+ * Event-level parallelism.
+ *
+ * With a frame dispatcher set, the events of an expensive frame are spread
+ * over "shards". A shard is a renderer of its own: it has its own caches,
+ * shaper, rasterizer, event cache and FT_Library/FT_Faces, and renders events
+ * from start to finish without any locking. Only the font selector, which is
+ * needed when a face is opened, is shared and protected by a lock. The main
+ * renderer is shard 0, the others are created when they are first needed.
+ *
+ * An event stays with the shard that rendered it last, so caches remain as
+ * effective as with one renderer. A shard without work left takes events from
+ * the others. Sorting, collision handling and change detection work on all
+ * events together afterwards, in the same order as without shards.
  */
-static inline bool
-render_event_images(ASS_Renderer *priv, ASS_Event *event, int *cnt)
+#if !defined(_WIN32) && (!defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__))
+#define ENABLE_SHARDS 1
+#include <pthread.h>
+#include <stdatomic.h>
+#include <time.h>
+#else
+#define ENABLE_SHARDS 0
+#endif
+
+#define MAX_SHARDS 8
+#define SHARD_MIN_EVENTS 3          // fewer events use intra-event batches
+#define SHARD_MIN_COST 3000         // us of work in the last frame
+#define SHARD_MAX_PROBE 5000        // us, always use all threads for longer frames
+#define SHARD_USELESS_FRAMES 8      // go back to one thread after this many
+#define SHARD_PROBE_FRAMES 64       // or, to compare again, after this many
+#define SHARD_NEW_EVENTS 16         // start right away with this many new events
+
+/**
+ * \brief Grow priv->eimg to cnt entries
+ */
+static bool reserve_event_images(ASS_Renderer *priv, int cnt)
 {
-    if (*cnt >= priv->eimg_size) {
-        if (priv->eimg_size > INT_MAX / 2) {
-            ass_msg(priv->library, MSGL_ERR,
-                    "Failed to allocate event images");
-            return false;
-        }
-        int eimg_size = FFMAX(100, 2 * priv->eimg_size);
-        if (!ASS_REALLOC_ARRAY(priv->eimg, eimg_size)) {
-            ass_msg(priv->library, MSGL_ERR,
-                    "Failed to allocate event images");
-            return false;
-        }
-        priv->eimg_size = eimg_size;
+    if (cnt <= priv->eimg_size)
+        return true;
+    int eimg_size = FFMAX(100, priv->eimg_size);
+    while (eimg_size < cnt)
+        eimg_size = eimg_size > INT_MAX / 2 ? cnt : 2 * eimg_size;
+    if (!ASS_REALLOC_ARRAY(priv->eimg, eimg_size)) {
+        ass_msg(priv->library, MSGL_ERR, "Failed to allocate event images");
+        return false;
     }
-    if (ass_render_event(&priv->state, event, priv->eimg + *cnt))
-        (*cnt)++;
+    priv->eimg_size = eimg_size;
     return true;
 }
+
+static int render_serial(ASS_Renderer *priv, const int *eids, int n)
+{
+    int cnt = 0;
+    for (int i = 0; i < n; i++) {
+        priv->eimg[cnt].repeated_text = priv->eimg[i].repeated_text;
+        if (ass_render_event(&priv->state, priv->track->events + eids[i],
+                             priv->eimg + cnt))
+            cnt++;
+    }
+    return cnt;
+}
+
+#if ENABLE_SHARDS
+
+typedef struct event_shards {
+    pthread_mutex_t font_lock;
+    int n_threads;
+    ASS_Renderer *shard[MAX_SHARDS];    // [0] is the main renderer
+    atomic_bool in_use[MAX_SHARDS];     // a thread renders with the shard
+    atomic_uint next[MAX_SHARDS];       // next entry of each queue
+    unsigned end[MAX_SHARDS];
+    unsigned queued;                    // shards taking part in this frame
+    const int *eids;
+    int *order;                         // indices into eids, grouped by shard
+    bool *rendered;
+    int order_cap;
+    uint8_t *owner;                     // shard of each event of the track, +1
+    int owner_cap;
+    long long busy[MAX_SHARDS];
+    bool parallel;                      // the last frame used all threads
+    long long cost;                     // us spent on events without threads
+    int useless_frames, short_frames;   // since the last frame without threads
+    int last_count;
+} EventShards;
+
+static long long time_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000000LL + ts.tv_nsec / 1000;
+}
+
+static EventShards *main_shards(ASS_Renderer *priv)
+{
+    return priv->shard_parent ? priv->shard_parent->shards : priv->shards;
+}
+
+void ass_font_lock(ASS_Renderer *priv)
+{
+    EventShards *shards = main_shards(priv);
+    if (shards)
+        pthread_mutex_lock(&shards->font_lock);
+}
+
+void ass_font_unlock(ASS_Renderer *priv)
+{
+    EventShards *shards = main_shards(priv);
+    if (shards)
+        pthread_mutex_unlock(&shards->font_lock);
+}
+
+static void shard_empty_caches(ASS_Renderer *shard, bool fonts)
+{
+    ass_event_cache_clear(shard);
+    ass_cache_empty(shard->cache.composite_cache);
+    ass_cache_empty(shard->cache.bitmap_cache);
+    ass_cache_empty(shard->cache.outline_cache);
+    if (fonts) {
+        ass_cache_empty(shard->cache.font_cache);
+        ass_cache_empty(shard->cache.metrics_cache);
+    }
+}
+
+/**
+ * \brief Release everything shards hold of the current font selector
+ */
+void ass_shards_drop_fonts(ASS_Renderer *priv)
+{
+    EventShards *shards = priv->shards;
+    if (shards)
+        for (int i = 1; i < MAX_SHARDS; i++)
+            if (shards->shard[i])
+                shard_empty_caches(shards->shard[i], true);
+    ass_font_files_free(priv);
+}
+
+static void shards_done(ASS_Renderer *priv)
+{
+    EventShards *shards = priv->shards;
+    if (!shards)
+        return;
+    for (int i = 1; i < MAX_SHARDS; i++) {
+        ASS_Renderer *shard = shards->shard[i];
+        if (!shard)
+            continue;
+        // These belong to the main renderer
+        shard->fontselect = NULL;
+        memset(&shard->settings, 0, sizeof(shard->settings));
+        shard->user_override_style.FontName = NULL;
+        ass_renderer_done(shard);
+    }
+    ass_font_files_free(priv);
+    pthread_mutex_destroy(&shards->font_lock);
+    free(shards->order);
+    free(shards->rendered);
+    free(shards->owner);
+    free(shards);
+    priv->shards = NULL;
+}
+
+/**
+ * \brief Get shard i ready for the frame the main renderer has started
+ */
+static bool shard_start_frame(ASS_Renderer *priv, int i, int n)
+{
+    EventShards *shards = priv->shards;
+    ASS_Renderer *shard = shards->shard[i];
+    if (!shard) {
+        shard = ass_renderer_init(priv->library);
+        if (!shard)
+            return false;
+        shard->shard_parent = priv;
+        shard->render_id = priv->render_id;
+        shards->shard[i] = shard;
+    }
+
+    if (shard->render_id != priv->render_id) {
+        shard_empty_caches(shard, false);
+        shard->render_id = priv->render_id;
+    }
+
+    shard->fontselect = priv->fontselect;
+    shard->num_emfonts = priv->num_emfonts;
+    shard->settings = priv->settings;
+    shard->user_override_style = priv->user_override_style;
+    shard->width = priv->width;
+    shard->height = priv->height;
+    shard->frame_content_width = priv->frame_content_width;
+    shard->frame_content_height = priv->frame_content_height;
+    shard->fit_width = priv->fit_width;
+    shard->fit_height = priv->fit_height;
+    shard->track = priv->track;
+    shard->time = priv->time;
+    shard->par_scale_x = priv->par_scale_x;
+    shard->frame_seq = priv->frame_seq;
+    shard->frame_state_hash = priv->frame_state_hash;
+    if (shard->event_cache_state_hash != priv->frame_state_hash) {
+        ass_event_cache_clear(shard);
+        shard->event_cache_state_hash = priv->frame_state_hash;
+    }
+    shard->prev_clip_cursor = priv->prev_images_root;
+
+    // The configured limits apply to all shards together
+    shard->cache.glyph_max = priv->cache.glyph_max;
+    shard->cache.bitmap_max_size = priv->cache.bitmap_max_size / n;
+    shard->cache.composite_max_size = priv->cache.composite_max_size / n;
+    shard->cache.tags_max_size = TAGS_CACHE_MAX_SIZE / n;
+
+    setup_shaper(shard->state.shaper, shard);
+    check_cache_limits(shard, &shard->cache);
+    return true;
+}
+
+static void render_queue(ASS_Renderer *priv, ASS_Renderer *shard, unsigned index, unsigned q)
+{
+    EventShards *shards = priv->shards;
+    unsigned i;
+    while (atomic_load_explicit(&shards->next[q], memory_order_relaxed) < shards->end[q] &&
+           (i = atomic_fetch_add_explicit(&shards->next[q], 1,
+                                          memory_order_relaxed)) < shards->end[q]) {
+        int pos = shards->order[i];
+        int eid = shards->eids[pos];
+        shards->owner[eid] = index + 1;
+        shards->rendered[pos] =
+            ass_render_event(&shard->state, priv->track->events + eid,
+                             priv->eimg + pos);
+    }
+}
+
+static bool take_shard(EventShards *shards, unsigned i)
+{
+    return !atomic_exchange_explicit(&shards->in_use[i], true, memory_order_acquire);
+}
+
+static void leave_shard(EventShards *shards, unsigned i)
+{
+    atomic_store_explicit(&shards->in_use[i], false, memory_order_release);
+}
+
+static void run_shards(void *data, unsigned index)
+{
+    ASS_Renderer *priv = data;
+    EventShards *shards = priv->shards;
+    long long start = time_us();
+
+    // Shards are not bound to a thread. Render whole queues with the shard that
+    // has the events in its cache, also those of threads that did not wake up yet.
+    for (unsigned k = 0; k < shards->queued; k++) {
+        unsigned q = (index + k) % shards->queued;
+        if (take_shard(shards, q)) {
+            render_queue(priv, shards->shard[q], q, q);
+            leave_shard(shards, q);
+        }
+    }
+
+    // Then take single events from the queues that are left
+    for (unsigned k = 0; k < shards->queued; k++) {
+        unsigned i = (index + k) % shards->queued;
+        if (!take_shard(shards, i))
+            continue;
+        for (unsigned q = 0; q < shards->queued; q++)
+            render_queue(priv, shards->shard[i], i, q);
+        leave_shard(shards, i);
+        break;
+    }
+    shards->busy[index] = time_us() - start;
+}
+
+static bool reserve_shard_queues(EventShards *shards, int n, int n_events)
+{
+    if (n > shards->order_cap) {
+        int cap = FFMAX(n, 256);
+        if (cap <= INT_MAX / 2)
+            cap = FFMAX(cap, FFMIN(2 * (long long) shards->order_cap, INT_MAX));
+        if (!ASS_REALLOC_ARRAY(shards->order, cap) ||
+            !ASS_REALLOC_ARRAY(shards->rendered, cap))
+            return false;
+        shards->order_cap = cap;
+    }
+    if (n_events > shards->owner_cap) {
+        int cap = FFMAX(n_events, FFMIN(2 * (long long) shards->owner_cap, INT_MAX));
+        if (!ASS_REALLOC_ARRAY(shards->owner, cap))
+            return false;
+        memset(shards->owner + shards->owner_cap, 0, cap - shards->owner_cap);
+        shards->owner_cap = cap;
+    }
+    return true;
+}
+
+/**
+ * \brief Find new events with far more text than the others
+ * \param large in order, room for MAX_SHARDS
+ */
+static int find_large_events(ASS_Renderer *priv, const int *eids, int n, int *large)
+{
+    const ASS_Event *events = priv->track->events;
+    size_t total = 0;
+    for (int i = 0; i < n; i++)
+        total += events[eids[i]].Text ? strlen(events[eids[i]].Text) : 0;
+    size_t min = FFMAX(4 * (total / n), 1000);
+    int count = 0;
+    for (int i = 0; i < n && count < MAX_SHARDS && total >= min; i++)
+        if (!priv->shards->owner[eids[i]] && events[eids[i]].Text &&
+                strlen(events[eids[i]].Text) >= min)
+            large[count++] = i;
+    return count;
+}
+
+/**
+ * \brief Render events on all shards
+ * \param parallel false to only use the caches of the shards, on this thread
+ * \return number of events in priv->eimg, or -1 if none was rendered
+ */
+static int render_sharded(ASS_Renderer *priv, const int *eids, int n, bool parallel)
+{
+    EventShards *shards = priv->shards;
+    int n_shards = parallel ? FFMIN(shards->n_threads, n) : 1;
+    if (!reserve_shard_queues(shards, n, priv->track->n_events))
+        return -1;
+    if (!parallel)
+        for (int i = 0; i < n; i++)
+            n_shards = FFMAX(n_shards, shards->owner[eids[i]]);
+    n_shards = FFMIN(n_shards, shards->n_threads);
+    for (int i = 1; i < n_shards; i++) {
+        if (!shard_start_frame(priv, i, n_shards)) {
+            n_shards = i;
+            break;
+        }
+    }
+    if (n_shards < 2) {
+        for (int i = 0; !parallel && i < n; i++)
+            shards->owner[eids[i]] = 1;
+        return -1;
+    }
+
+    // A large drawing can need as much time as all other events of a shard.
+    // Start with these, each on another shard.
+    int large[MAX_SHARDS], n_large = parallel ? find_large_events(priv, eids, n, large) : 0;
+    for (int i = 0; i < n_large; i++)
+        shards->owner[eids[large[i]]] = i % n_shards + 1;
+
+    // Events without an owner are spread in contiguous runs, as neighbours
+    // are likely to have glyphs and clips in common.
+    unsigned count[MAX_SHARDS + 1] = {0};
+    for (int i = 0; i < n; i++) {
+        uint8_t *owner = &shards->owner[eids[i]];
+        if (!*owner || *owner > n_shards)
+            *owner = parallel ? (long long) i * n_shards / n + 1 : 1;
+        count[*owner]++;
+    }
+    for (int i = 0; i < n_shards; i++) {
+        count[i + 1] += count[i];
+        atomic_store_explicit(&shards->next[i], count[i], memory_order_relaxed);
+        shards->end[i] = count[i + 1];
+    }
+    for (int i = 0; i < n_large; i++)
+        shards->order[count[shards->owner[eids[large[i]]] - 1]++] = large[i];
+    for (int i = 0, k = 0; i < n; i++) {
+        if (k < n_large && i == large[k])
+            k++;
+        else
+            shards->order[count[shards->owner[eids[i]] - 1]++] = i;
+    }
+
+    shards->eids = eids;
+    shards->queued = n_shards;
+
+    // Shards render every event completely, without intra-event batches
+    FrameBatch *batch = priv->batch;
+    CacheStore cache = priv->cache;
+    priv->batch = NULL;
+    priv->cache.tags_max_size = TAGS_CACHE_MAX_SIZE / n_shards;
+    if (!parallel) {
+        for (int i = 0; i < n_shards; i++)
+            render_queue(priv, shards->shard[i], i, i);
+    } else if (batch->dispatch(batch->opaque, run_shards, priv, n_shards)) {
+        // Nothing is left to do for shards that did run
+        for (int i = 0; i < n_shards; i++)
+            run_shards(priv, i);
+    }
+    priv->cache.tags_max_size = cache.tags_max_size;
+    priv->batch = batch;
+
+    if (parallel) {
+        // More threads can also be slower, as each fills its own caches. Short
+        // frames go back to one thread from time to time to compare.
+        long long time = 0;
+        for (int i = 0; i < n_shards; i++)
+            time = FFMAX(time, shards->busy[i]);
+        shards->parallel = true;
+        if (time < SHARD_MAX_PROBE) {
+            if (4 * time > 3 * shards->cost)
+                shards->useless_frames++;
+            if (++shards->short_frames >= SHARD_PROBE_FRAMES ||
+                    shards->useless_frames >= SHARD_USELESS_FRAMES) {
+                shards->parallel = false;
+                shards->cost = 0;
+            }
+        }
+    }
+
+    int cnt = 0;
+    for (int i = 0; i < n; i++) {
+        if (!shards->rendered[i])
+            continue;
+        if (cnt != i)
+            priv->eimg[cnt] = priv->eimg[i];
+        cnt++;
+    }
+    return cnt;
+}
+
+static int render_active_events(ASS_Renderer *priv, const int *eids, int n)
+{
+    if (!reserve_event_images(priv, n))
+        return 0;
+
+    mark_repeated_text(priv, eids, n);
+    EventShards *shards = priv->shards;
+    if (!priv->batch || !shards || shards->n_threads < 2 ||
+            priv->glyph_run_callback)
+        return render_serial(priv, eids, n);
+
+    // Events stay with the shard that has them in its cache, also when the
+    // frame is not worth other threads
+    bool many_new = n - shards->last_count >= SHARD_NEW_EVENTS;
+    bool costly = shards->parallel || shards->cost >= SHARD_MIN_COST;
+    shards->last_count = n;
+    if (n >= SHARD_MIN_EVENTS && (many_new || costly)) {
+        int cnt = render_sharded(priv, eids, n, true);
+        if (cnt >= 0)
+            return cnt;
+    }
+
+    long long start = time_us();
+    int cnt = costly ? -1 : render_sharded(priv, eids, n, false);
+    if (cnt < 0)
+        cnt = render_serial(priv, eids, n);
+    shards->cost = time_us() - start;
+    shards->parallel = false;
+    shards->useless_frames = shards->short_frames = 0;
+    return cnt;
+}
+
+void ass_set_frame_threads(ASS_Renderer *priv, int threads)
+{
+    threads = FFMINMAX(threads, 1, MAX_SHARDS);
+    if (!priv->shards) {
+        if (threads == 1)
+            return;
+        EventShards *shards = calloc(1, sizeof(*shards));
+        if (!shards)
+            return;
+        if (pthread_mutex_init(&shards->font_lock, NULL)) {
+            free(shards);
+            return;
+        }
+        shards->shard[0] = priv;
+        priv->shards = shards;
+    }
+    priv->shards->n_threads = threads;
+}
+
+#else
+
+void ass_font_lock(ASS_Renderer *priv) {}
+void ass_font_unlock(ASS_Renderer *priv) {}
+void ass_shards_drop_fonts(ASS_Renderer *priv) {}
+static void shards_done(ASS_Renderer *priv) {}
+void ass_set_frame_threads(ASS_Renderer *priv, int threads) {}
+
+static int render_active_events(ASS_Renderer *priv, const int *eids, int n)
+{
+    if (!reserve_event_images(priv, n))
+        return 0;
+    mark_repeated_text(priv, eids, n);
+    return render_serial(priv, eids, n);
+}
+
+#endif
 
 typedef enum {
     COLLISIONS_NONE,
@@ -6550,7 +7174,8 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
     int b0 = head >> EVENT_BLOCK_SHIFT;
     int n_blocks = (abs_end + EVENT_BLOCK_SIZE - 1) >> EVENT_BLOCK_SHIFT;
     ASS_Event *base = head ? parser_priv->events_alloc_base : track->events;
-    int cnt = 0;
+    int n_active = 0;
+    bool ok = true;
     if (use_blocks && parser_priv->event_blocks_sorted) {
         int n_sorted = parser_priv->event_sorted_count;
         int sorted_blocks = (n_sorted + EVENT_BLOCK_SIZE - 1) >> EVENT_BLOCK_SHIFT;
@@ -6559,8 +7184,6 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
         int b_end = find_end_active_block(
             parser_priv->event_block_start, b_start, sorted_blocks, now);
 
-        int n_active = 0;
-        bool ok = true;
         for (int b = b_start; b < b_end && ok; b++) {
             if (parser_priv->event_block_start[b] > now ||
                     parser_priv->event_block_end[b] <= now)
@@ -6601,30 +7224,14 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
                 }
             }
         }
-        if (ok) {
-            sort_active_eids(priv->active_eids, n_active);
-            for (int a = 0; a < n_active; a++) {
-                if (!render_event_images(priv, track->events + priv->active_eids[a], &cnt))
-                    break;
-            }
-        } else {
-            for (int i = 0; i < track->n_events; i++) {
-                ASS_Event *event = track->events + i;
-                if ((event->Start <= now) &
-                        (now < (event->Start + event->Duration))) {
-                    if (!render_event_images(priv, event, &cnt))
-                        break;
-                }
-            }
-        }
+        sort_active_eids(priv->active_eids, n_active);
     } else if (use_blocks && track->n_events > 0) {
         int b_start = find_first_active_block(
             parser_priv->event_block_prefix_max_end, b0, n_blocks, now);
         int b_end = parser_priv->event_blocks_mono ?
             find_end_active_block(parser_priv->event_block_start, b_start, n_blocks, now) :
             n_blocks;
-        bool stop = false;
-        for (int b = b_start; b < b_end && !stop; b++) {
+        for (int b = b_start; b < b_end && ok; b++) {
             if (parser_priv->event_block_start[b] > now ||
                     parser_priv->event_block_end[b] <= now)
                 continue;
@@ -6634,8 +7241,8 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
                 ASS_Event *event = base + i;
                 if ((event->Start <= now) &
                         (now < (event->Start + event->Duration))) {
-                    if (!render_event_images(priv, event, &cnt)) {
-                        stop = true;
+                    if (!push_active_eid(priv, &n_active, i - head)) {
+                        ok = false;
                         break;
                     }
                 }
@@ -6646,11 +7253,13 @@ ASS_Image *ass_render_frame(ASS_Renderer *priv, ASS_Track *track,
             ASS_Event *event = track->events + i;
             if ((event->Start <= now) &
                     (now < (event->Start + event->Duration))) {
-                if (!render_event_images(priv, event, &cnt))
+                if (!push_active_eid(priv, &n_active, i))
                     break;
             }
         }
     }
+
+    int cnt = render_active_events(priv, priv->active_eids, n_active);
 
     ASS_Image *images = finish_frame(priv, cnt, COLLISIONS_TRACKED, detect_change);
 
@@ -6676,16 +7285,17 @@ ASS_Image *ass_render_events(ASS_Renderer *priv, ASS_Track *track,
         return NULL;
     }
 
-    int cnt = 0;
+    int n_active = 0;
     for (int i = 0; i < n_eids; i++) {
         if (eids[i] < 0 || eids[i] >= track->n_events)
             continue;
         ASS_Event *event = track->events + eids[i];
         if (event->Start <= now && now < event->Start + event->Duration) {
-            if (!render_event_images(priv, event, &cnt))
+            if (!push_active_eid(priv, &n_active, eids[i]))
                 break;
         }
     }
+    int cnt = render_active_events(priv, priv->active_eids, n_active);
 
     return finish_frame(priv, cnt,
                         flags & ASS_RENDER_EVENTS_NO_COLLISIONS ?

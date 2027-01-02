@@ -46,7 +46,12 @@
 #define BITMAP_CACHE_MAX_SIZE (128 * MEGABYTE)
 #define COMPOSITE_CACHE_RATIO 2
 #define COMPOSITE_CACHE_MAX_SIZE (BITMAP_CACHE_MAX_SIZE / COMPOSITE_CACHE_RATIO)
-#define TAGS_CACHE_MAX_SIZE (4 * MEGABYTE)
+// Budget for compiled override tags. Typeset frames go through all their blocks
+// in the same order every frame, so an LRU cache smaller than that set never
+// hits. It is divided between the event shards of a renderer.
+#define TAGS_CACHE_MAX_SIZE (32 * MEGABYTE)
+// Largest single tag block in the cache, in text bytes and in token bytes.
+#define TAGS_CACHE_MAX_BLOCK MEGABYTE
 
 #define PARSED_FADE (1<<0)
 #define PARSED_A    (1<<1)
@@ -76,6 +81,7 @@ typedef struct {
 
 typedef struct {
     ASS_Image result;
+    ASS_Renderer *owner;        // (shard) renderer whose caches and pool it uses
     CompositeHashValue *source;
     unsigned char *buffer;
     SharedBitmapBuf *shared_buf;
@@ -117,6 +123,7 @@ typedef struct {
     int detect_collisions;
     int shift_direction;
     ASS_Event *event;
+    bool repeated_text;         // see mark_repeated_text()
 } EventImages;
 
 typedef enum {
@@ -397,6 +404,7 @@ typedef struct {
     size_t glyph_max;
     size_t bitmap_max_size;
     size_t composite_max_size;
+    size_t tags_max_size;
 } CacheStore;
 
 typedef struct {
@@ -460,7 +468,18 @@ struct ass_renderer {
     uint64_t *style_fp;
     uint64_t *style_fp_frame;
     int style_fp_cap;
+
+    // Event-level parallelism, see render_sharded()
+    struct event_shards *shards;    // only in the main renderer
+    ASS_Renderer *shard_parent;     // only in a shard
+    struct font_file *font_files;   // files opened by shards, in the main renderer
 };
+
+void ass_shards_drop_fonts(ASS_Renderer *priv);
+
+// Serialize access to the font selector between event shards
+void ass_font_lock(ASS_Renderer *priv);
+void ass_font_unlock(ASS_Renderer *priv);
 
 void ass_event_cache_clear(ASS_Renderer *priv);
 

@@ -669,11 +669,93 @@ static void report_face_opened(ASS_Font *font, int uid, FT_Face face)
         face->num_faces, FT_Get_Postscript_Name(face), n_coords, coords);
 }
 
+typedef struct font_file {
+    struct font_file *next;
+    char *path;
+    unsigned char *data;
+    size_t size;
+} FontFile;
+
+void ass_font_files_free(ASS_Renderer *priv)
+{
+    FontFile *file = priv->font_files;
+    priv->font_files = NULL;
+    while (file) {
+        FontFile *next = file->next;
+        free(file->path);
+        free(file->data);
+        free(file);
+        file = next;
+    }
+}
+
+static FontFile *load_font_file(ASS_Renderer *priv, const char *path)
+{
+    for (FontFile *file = priv->font_files; file; file = file->next)
+        if (!strcmp(file->path, path))
+            return file;
+
+    FontFile *file = calloc(1, sizeof(*file));
+    FILE *fp = file ? ass_open_file(path, FN_EXTERNAL) : NULL;
+    if (!fp) {
+        free(file);
+        return NULL;
+    }
+    long size = fseek(fp, 0, SEEK_END) ? -1 : ftell(fp);
+    bool ok = size > 0 && !fseek(fp, 0, SEEK_SET) &&
+        (file->data = malloc(size)) &&
+        fread(file->data, 1, size, fp) == (size_t) size &&
+        (file->path = strdup(path));
+    fclose(fp);
+    if (!ok) {
+        free(file->data);
+        free(file);
+        return NULL;
+    }
+    file->size = size;
+    file->next = priv->font_files;
+    priv->font_files = file;
+    return file;
+}
+
+/**
+ * \brief Open a font file for an event shard.
+ * All shards read the same copy of the file, so that glyph loading does no
+ * file access, which Emscripten would proxy to the thread waiting for them.
+ */
+static FT_Face open_face_in_memory(ASS_Renderer *shard, const char *path,
+                                   const char *postscript_name, int index)
+{
+    FontFile *file = load_font_file(shard->shard_parent, path);
+    if (!file)
+        return ass_face_open(shard->library, shard->ftlibrary, path,
+                             postscript_name, index);
+
+    FT_Face face;
+    if (FT_New_Memory_Face(shard->ftlibrary, file->data, file->size,
+                           FFMAX(index, 0), &face))
+        return NULL;
+    if (index >= 0 || face->num_faces == 1)
+        return face;
+
+    // See ass_face_open()
+    int n_faces = face->num_faces;
+    for (int i = 0;;) {
+        const char *name = FT_Get_Postscript_Name(face);
+        if (name && postscript_name && !strcmp(name, postscript_name))
+            return face;
+        FT_Done_Face(face);
+        if (++i >= n_faces || FT_New_Memory_Face(shard->ftlibrary, file->data,
+                                                 file->size, i, &face))
+            return NULL;
+    }
+}
+
 /**
  * \brief Select a face with the given charcode and add it to ASS_Font
  * \return index of the new face in font->faces, -1 if failed
  */
-static int add_face(ASS_FontSelector *fontsel, ASS_Font *font, uint32_t ch)
+static int add_face_unlocked(ASS_FontSelector *fontsel, ASS_Font *font, uint32_t ch)
 {
     char *path;
     char *postscript_name = NULL;
@@ -702,7 +784,10 @@ static int add_face(ASS_FontSelector *fontsel, ASS_Font *font, uint32_t ch)
         }
     }
 
-    if (ass_fontselect_get_shared_face(fontsel, uid, &face, &hb_font,
+    // FT_Face is not thread-safe, so an event shard opens its own
+    ASS_Renderer *shard = font->renderer->shard_parent ? font->renderer : NULL;
+
+    if (!shard && ass_fontselect_get_shared_face(fontsel, uid, &face, &hb_font,
                                        &arabic_charset, &metrics_set)) {
         if (!metrics_set) {
             set_font_metrics(face);
@@ -735,6 +820,8 @@ static int add_face(ASS_FontSelector *fontsel, ASS_Font *font, uint32_t ch)
     if (stream.func) {
         face = ass_face_stream(font->library, font->ftlibrary, path,
                                &stream, index);
+    } else if (shard) {
+        face = open_face_in_memory(shard, path, postscript_name, index);
     } else {
         face = ass_face_open(font->library, font->ftlibrary, path,
                              postscript_name, index);
@@ -760,13 +847,22 @@ static int add_face(ASS_FontSelector *fontsel, ASS_Font *font, uint32_t ch)
     font->faces_cmap_cache[font->n_faces] =
         calloc(ASS_FONT_CMAP_CACHE_SIZE, sizeof(AssCmapEntry));
 
-    ass_fontselect_set_shared_face(fontsel, uid, face,
-                                   font->hb_fonts[font->n_faces],
-                                   arabic_charset);
+    if (!shard)
+        ass_fontselect_set_shared_face(fontsel, uid, face,
+                                       font->hb_fonts[font->n_faces],
+                                       arabic_charset);
 
     ret = font->n_faces++;
 
 fail:
+    return ret;
+}
+
+static int add_face(ASS_FontSelector *fontsel, ASS_Font *font, uint32_t ch)
+{
+    ass_font_lock(font->renderer);
+    int ret = add_face_unlocked(fontsel, font, ch);
+    ass_font_unlock(font->renderer);
     return ret;
 }
 
@@ -789,6 +885,7 @@ size_t ass_font_construct(void *key, void *value, void *priv)
     ASS_FontDesc *desc = key;
     ASS_Font *font = value;
 
+    font->renderer = render_priv;
     font->library = render_priv->library;
     font->ftlibrary = render_priv->ftlibrary;
     font->n_faces = 0;
